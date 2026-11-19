@@ -118,6 +118,65 @@ def _meminfo():
         rss = next(int(line.split()[1]) * 1024 for line in f if line.startswith("VmRSS"))
     return info["MemTotal"], info["MemAvailable"], rss
 
+class _mallinfo2(__import__("ctypes").Structure):
+    _fields_ = [(name, __import__("ctypes").c_size_t) for name in
+                ("arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks", "fsmblks", "uordblks", "fordblks", "keepcost")]
+
+# memory_report: XR_MEMREPORT=0 switches the report off, XR_MALLOC_TRIM=0 the malloc_trim(0) of trim=True
+MEMREPORT = os.environ.get("XR_MEMREPORT", "1") == "1"
+MALLOC_TRIM = os.environ.get("XR_MALLOC_TRIM", "1") == "1"
+
+def memory_report(stage, fragments=(), trim=False):
+    """
+    one line at a stage boundary (speedup_plan_K2_profile.md issue 3): RSS of the process, glibc's heap (in use /
+    free but kept in the arenas / mmapped), the large pre-contraction cache and hummr's density-engine cache of the
+    given fragments (HummrXRFragment or engines with density_cache_info), to tell live data from memory that glibc
+    keeps after it was freed; trim: malloc_trim(0) afterwards (glibc returns the free arena memory to the system)
+    and the RSS after it
+    """
+    if not MEMREPORT and not trim:
+        return
+    import ctypes
+    def rss():
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+        return 0
+    GB = 1e9
+    parts = [f"RSS {rss() / GB:.2f} GB"]
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallinfo2.restype = _mallinfo2
+        mi = libc.mallinfo2()
+        parts.append(f"heap in use {mi.uordblks / GB:.2f} / free {mi.fordblks / GB:.2f} / mmapped {mi.hblkhd / GB:.2f} GB")
+    except (OSError, AttributeError):
+        libc = None
+    parts.append(f"large cache {precontract_module._large_bytes / GB:.2f} GB")
+    try:
+        from hummr_dens.streamed import INSTANCES
+        parts.append(f"explicit densities {sum(p.cache_bytes() for p in list(INSTANCES)) / GB:.2f} GB")
+    except ImportError:
+        pass
+    import heap
+    if heap.stats["trims"]:
+        parts.append(f"heap trims {heap.stats['trims']} ({heap.stats['released_bytes'] / GB:.2f} GB released)")
+    seen = set()
+    for frag in fragments:
+        engine = getattr(frag, "_engine", frag)
+        if id(engine) in seen or not hasattr(engine, "density_cache_info"):
+            continue
+        seen.add(id(engine))
+        n, total, largest, peak = engine.density_cache_info()
+        parts.append(f"hummr engines {n}: {total / GB:.2f} GB (largest {largest / GB:.2f}, largest so far {peak / GB:.2f})")
+    if trim and MALLOC_TRIM and libc is not None:
+        import gc
+        gc.collect()
+        libc.malloc_trim(0)
+        parts.append(f"after malloc_trim RSS {rss() / GB:.2f} GB")
+    if MEMREPORT:
+        print(f"MEMORY [{stage}] " + ", ".join(parts), flush=True)
+
 def resolve_memory_budget(memory_budget, n_mo, n_act, xr_level, states, n_frag=2):
     """
     The byte budget of the cached intermediates of one XR Hamiltonian build:
@@ -143,13 +202,15 @@ def resolve_memory_budget(memory_budget, n_mo, n_act, xr_level, states, n_frag=2
 
 def apply_memory_budget(memory_budget, n_frag=2):
     """
-    Splits the budget B of one XR Hamiltonian build: B/4 for the large pre-contracted intermediates (precontract),
-    B/n_frag for the density provider of every fragment, which keeps half of it as explicit densities and gives the
-    other half to hummr's density engines (see hummr_dens/streamed.py). For a dimer of one molecule (one shared
-    hummr instance) this is B/4 + 2 x B/4 + B/4. Returns the budget of one density provider.
+    Splits the budget B of one XR Hamiltonian build: B/8 for the large pre-contracted intermediates (precontract),
+    B/16 for the small ones above the unbounded size, B/n_frag for the density provider of every fragment, which
+    gives half of it to hummr's density engines, a quarter to its explicit densities and an eighth to transformed
+    densities (see hummr_dens/streamed.py). For a dimer of one molecule (one shared hummr instance) the caches add up
+    to B/8 + B/16 + B/4 + 2 x (B/8 + B/16) = 13/16 B, the rest is left for live data and transient chunks (before:
+    up to 1.4 B, mains/xr_performance_optimizations.md). Returns the budget of one density provider.
     """
-    precontract_module.set_large_cache_limit(memory_budget / 4)
-    precontract_module.set_small_cache_limit(memory_budget / 8)
+    precontract_module.set_large_cache_limit(memory_budget / 8)
+    precontract_module.set_small_cache_limit(memory_budget / 16)
     return memory_budget / n_frag
 
 def build_frag_densities(dens_builder, frag_name, states, xr_level, n_elec_ref, bra_states=None, streamed=False,
@@ -372,19 +433,32 @@ def overlap_truncation(S2, labels, weights, sector_slices, min_eigval, max_weigh
             lo, hi = (mid, hi) if lowest(mid) < min_eigval else (lo, mid)
     return keep_masks(hi), lowest(hi), hi
 
+# the sums of dimer matrices of several sets of blocks (S2H2, dL^[2]) in one pass over the sector blocks (XR_term.
+# dimer_matrix with a list): the pre-contractions of all of them for a fragment transition are requested together,
+# so that hummr's kernel can serve the integrals of several of them in one density pass (_kernel_batched);
+# XR_JOINT_PASS=0: one pass per set of blocks
+JOINT_PASS = os.environ.get("XR_JOINT_PASS", "1") == "1"
+
+def dimer_matrix_sum(terms, dimer_sectors, matrix_timer):
+    """sum over (blocks, diagrams) of XR_term.dimer_matrix(blocks, diagrams, (0,1), dimer_sectors)"""
+    if JOINT_PASS:
+        return XR_term.dimer_matrix(terms, None, (0,1), dimer_sectors, matrix_timer)
+    return sum(XR_term.dimer_matrix(b, t, (0,1), dimer_sectors, matrix_timer) for b, t in terms)
+
 def _s2h2(blocks, xr_order, dimer_sectors, matrix_timer):
     """S2H2 of XR[1]/[2] in the dimer-sector ordering of XR_term.dimer_matrix, including the monomer terms (blocks: the
     ST/SU/SV blocks of get_xr_H with the symmetric, biorthogonal and V_diff integrals)"""
-    def M(blocks, terms):
-        return XR_term.dimer_matrix(blocks, terms, (0,1), dimer_sectors, matrix_timer)
     if xr_order == 1:
-        return M(blocks.ST_symm, {1: D.ST1[0], 2: D.ST2[0]}) + M(blocks.SU_symm, {1: D.SU1[0], 2: D.SU2[0]}) \
-             + M(blocks.ST_bior, {2: D.ST2[1]}) + M(blocks.SU_bior, {2: D.SU2[1]}) \
-             + M(blocks.SV_diff, {1: D.SV1[0], 2: D.SV2[0]}) + M(blocks.SV_bior, {2: D.SV2[1]})
+        return dimer_matrix_sum([(blocks.ST_symm, {1: D.ST1[0], 2: D.ST2[0]}), (blocks.SU_symm, {1: D.SU1[0], 2: D.SU2[0]}),
+                                 (blocks.ST_bior, {2: D.ST2[1]}), (blocks.SU_bior, {2: D.SU2[1]}),
+                                 (blocks.SV_diff, {1: D.SV1[0], 2: D.SV2[0]}), (blocks.SV_bior, {2: D.SV2[1]})],
+                                dimer_sectors, matrix_timer)
     elif xr_order == 2:
-        return M(blocks.ST_symm, {1: D.ST1[0], 2: D.ST2[0] + D.ST2[1]}) + M(blocks.SU_symm, {1: D.SU1[0], 2: D.SU2[0] + D.SU2[1]}) \
-             + M(blocks.ST_bior, {2: D.ST2[2]}) + M(blocks.SU_bior, {2: D.SU2[2]}) \
-             + M(blocks.SV_symm, {1: D.SV1[0], 2: D.SV2[0]}) + M(blocks.SV_diff, {2: D.SV2[1]}) + M(blocks.SV_bior, {2: D.SV2[2]})
+        return dimer_matrix_sum([(blocks.ST_symm, {1: D.ST1[0], 2: D.ST2[0] + D.ST2[1]}),
+                                 (blocks.SU_symm, {1: D.SU1[0], 2: D.SU2[0] + D.SU2[1]}),
+                                 (blocks.ST_bior, {2: D.ST2[2]}), (blocks.SU_bior, {2: D.SU2[2]}),
+                                 (blocks.SV_symm, {1: D.SV1[0], 2: D.SV2[0]}), (blocks.SV_diff, {2: D.SV2[1]}),
+                                 (blocks.SV_bior, {2: D.SV2[2]})], dimer_sectors, matrix_timer)
     raise NotImplementedError(f"S2H2 is implemented for the xr orders 1 and 2, not {xr_order}")
 
 def _product_ordering(H2blocked, dens, frag_sectors, dimer_sectors):
@@ -549,33 +623,40 @@ def xr_approximated(xr_order, leakage_ints=None, metric_ints=None, leakage_v_thr
                               or (xr_order >= 2 and (leakage_v_thresh or {}).get(2) is not None))
 
 def get_xr_states(ints, dens, xr_order, monomer_charges, target_multiplicity, target_state=0, target_charge=0,
-                  leakage_ints=None, metric_ints=None, leakage_v_thresh=None, metric_terms=None, leakage_pair_slots=2.5):
+                  leakage_ints=None, metric_ints=None, leakage_v_thresh=None, metric_terms=None, leakage_pair_slots=2.5,
+                  leakage_cache=None):
     """
     XR[xr_order] energies and states.  If one of the approximations leakage_ints (orders k <= xr_order), metric_ints
     (orders k <= xr_order) or leakage_v_thresh (xr_order 2) applies (xr_approximated), XR[n] is evaluated in the
     equivalent leakage form H0 + (S2^[n])^-1 L^[n] (get_leakage_metric_H with metric_order = leakage_order = n, which
     is identical to get_xr_H for exact integrals), otherwise with get_xr_H.  metric_terms, leakage_pair_slots: see
-    get_leakage_metric_H.
+    get_leakage_metric_H.  leakage_cache: a dict shared by the evaluations of several orders in the same state space
+    (get_leakage_metric_H cache); with it, XR[1] is evaluated in the leakage form as well, so that XR[2] reuses its
+    H0, L^[1] and S2 terms.
     """
-    if xr_approximated(xr_order, leakage_ints, metric_ints, leakage_v_thresh):
+    if xr_approximated(xr_order, leakage_ints, metric_ints, leakage_v_thresh) or (leakage_cache is not None and xr_order >= 1):
         return get_leakage_metric_states(ints, dens, monomer_charges, target_multiplicity, target_state=target_state,
                                          target_charge=target_charge, metric_order=xr_order, leakage_order=xr_order,
                                          leakage_ints=leakage_ints, metric_ints=metric_ints, leakage_v_thresh=leakage_v_thresh,
-                                         metric_terms=metric_terms, leakage_pair_slots=leakage_pair_slots)
+                                         metric_terms=metric_terms, leakage_pair_slots=leakage_pair_slots, cache=leakage_cache)
     H1, H2 = get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=target_charge)
     mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
     return get_xr_states_from_H(H1, H2, target_state=target_state, basis_mask=mask)
 
 def _int_difference(A, B, two_electron=False):
     """the integrals A - B (blocked as A, wrapped as in get_ints)"""
-    from get_ints import tensorly_wrapper, tensorly_wrapper2
+    from get_ints import tensor_wrapper, tensor_wrapper2
     def rule(*indices):
         return numpy.asarray(raw(A[indices])) - numpy.asarray(raw(B[indices]))
-    return wrap(dynamic_array(rule, A.ranges), [cached, (tensorly_wrapper2 if two_electron else tensorly_wrapper)(timer())])
+    return wrap(dynamic_array(rule, A.ranges), [cached, (tensor_wrapper2 if two_electron else tensor_wrapper)(timer())])
+
+# leakage_v_thresh[2] also factorizes the inter-fragment blocks of V_diff - V in the order-2 diagrams SV2[1] of dL^[2]
+# (otherwise only those of V in SV2[2]); XR_FACTORIZE_DV=0 switches it off
+FACTORIZE_V_DIFFERENCE = os.environ.get("XR_FACTORIZE_DV", "1") == "1"
 
 def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, target_charge=None, metric_order=4,
                          leakage_ints=None, metric_ints=None, leakage_v_thresh=None, leakage_order=2, metric_terms=None,
-                         leakage_pair_slots=2.5):
+                         leakage_pair_slots=2.5, cache=None):
     """
     H1, H2 (as get_xr_H) of the leakage-metric ansatz
 
@@ -609,6 +690,9 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
                   densities (overlap_terms), which are used instead of evaluating them again
     Requires the densities of xr_level 2 (xr_level 1 for leakage_order = metric_order = 1, xr_level 1 for
     metric_order 3; square, bra states = ket states).
+    cache:        a dict shared by consecutive calls with the same densities, integrals and approximations (e.g. XR[1]
+                  and then XR[2]): the blocks and the terms (H0, L^[1], S2 orders, dL^[2]) of the first call are reused,
+                  so XR[2] after XR[1] only adds dL^[2] and S2_(2) (the dict holds them until it is dropped)
     """
     if any(rho.get('rectangular', False) for rho in dens):
         raise ValueError("the leakage-metric Hamiltonian requires square densities (bra states = ket states)")
@@ -635,7 +719,12 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
         return XR_term.dimer_matrix(blocks, terms, (0,1), dimer_sectors, matrix_timer)
 
     # the blocks of every set of integrals (compressed ones only enter through their orders), and their terms
-    engines, memo = {}, {}
+    # (the key leaves out leakage_v_thresh, which only enters dL^[2], memoized with it: filtered by the order above,
+    #  it is {} for XR[1] and would otherwise drop the XR[1] terms before XR[2])
+    if cache is not None and cache.get("key") != (id(dens), leakage_pair_slots):
+        cache.clear()
+        cache.update(key=(id(dens), leakage_pair_slots), engines={}, memo={})
+    engines, memo = (cache["engines"], cache["memo"]) if cache is not None else ({}, {})
     def engine(i):
         if id(i) not in engines:
             symm_ints, bior_ints, _ = i
@@ -684,18 +773,24 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
             dU = _int_difference(symm_ints.U, bior_ints.U)
             dV0 = _int_difference(symm_ints.V, bior_ints.V_diff, two_electron=True)
             dV1 = _int_difference(bior_ints.V_diff, bior_ints.V, two_electron=True)
+            def SV_factorized(V):
+                blocks = V_factorized_blocks(dens, struct(S=S, V=V), SV_diagrams, e.contract_cache, diag_timer, precon_timer,
+                                             target_multiplicity, leakage_v_thresh[2])
+                blocks._supersys_info.pair_slots = leakage_pair_slots
+                return blocks
             if leakage_v_thresh.get(2) is None:
-                SV_bior = e.SV_bior
+                SV_bior, SV_dV1 = e.SV_bior, e.B(struct(S=S, V=dV1), SV_diagrams)
             else:
-                SV_bior = V_factorized_blocks(dens, struct(S=S, V=bior_ints.V), SV_diagrams, e.contract_cache, diag_timer, precon_timer,
-                                              target_multiplicity, leakage_v_thresh[2])
-                SV_bior._supersys_info.pair_slots = leakage_pair_slots
-            dS2H2 = M(e.B(struct(S=S, T=dT), ST_diagrams), {2: D.ST2[1]}) + M(e.ST_bior, {2: D.ST2[2]}) \
-                  + M(e.B(struct(S=S, U=dU), SU_diagrams), {2: D.SU2[1]}) + M(e.SU_bior, {2: D.SU2[2]}) \
-                  + M(e.B(struct(S=S, V=dV0), SV_diagrams), {1: D.SV1[0], 2: D.SV2[0]}) \
-                  + M(e.B(struct(S=S, V=dV1), SV_diagrams), {2: D.SV2[1]}) + M(SV_bior, {2: D.SV2[2]})
+                SV_bior = SV_factorized(bior_ints.V)
+                # (the order-2 diagrams with V_diff - V: ~40 % of the wall time of the naphthalene dimer with the
+                #  complete V, see FACTORIZE_V_DIFFERENCE)
+                SV_dV1 = SV_factorized(dV1) if FACTORIZE_V_DIFFERENCE else e.B(struct(S=S, V=dV1), SV_diagrams)
+            dS2H2 = dimer_matrix_sum([(e.B(struct(S=S, T=dT), ST_diagrams), {2: D.ST2[1]}), (e.ST_bior, {2: D.ST2[2]}),
+                                      (e.B(struct(S=S, U=dU), SU_diagrams), {2: D.SU2[1]}), (e.SU_bior, {2: D.SU2[2]}),
+                                      (e.B(struct(S=S, V=dV0), SV_diagrams), {1: D.SV1[0], 2: D.SV2[0]}),
+                                      (SV_dV1, {2: D.SV2[1]}), (SV_bior, {2: D.SV2[2]})], dimer_sectors, matrix_timer)
             return dS2H2 - S_order(i, 2) @ H0(i)
-        return term(i, "dL2", f)
+        return term(i, ("dL2", repr(leakage_v_thresh)), f)
 
     leakage = L1(leakage_ints.get(1, ints))
     if leakage_order == 2:
@@ -724,11 +819,11 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
 
 def get_leakage_metric_states(ints, dens, monomer_charges, target_multiplicity, target_state=0, target_charge=0, metric_order=4,
                               leakage_ints=None, metric_ints=None, leakage_v_thresh=None, leakage_order=2, metric_terms=None,
-                              leakage_pair_slots=2.5):
+                              leakage_pair_slots=2.5, cache=None):
     """get_xr_states for the leakage-metric Hamiltonian (get_leakage_metric_H)"""
     H1, H2 = get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, target_charge=target_charge,
                                   metric_order=metric_order, leakage_ints=leakage_ints, metric_ints=metric_ints,
                                   leakage_v_thresh=leakage_v_thresh, leakage_order=leakage_order, metric_terms=metric_terms,
-                                  leakage_pair_slots=leakage_pair_slots)
+                                  leakage_pair_slots=leakage_pair_slots, cache=cache)
     mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
     return get_xr_states_from_H(H1, H2, target_state=target_state, basis_mask=mask)

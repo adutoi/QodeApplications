@@ -147,9 +147,56 @@ def tensordot(a, b, axes=2):
     free_a = [k for k in range(a.ndim) if k not in axes_a]
     free_b = [k for k in range(b.ndim) if k not in axes_b]
     n_sum = int(np.prod([a.shape[i] for i in axes_a], dtype=np.int64))
-    at = transpose_copy(a, free_a + axes_a).reshape(-1, n_sum)
-    bt = transpose_copy(b, axes_b + free_b).reshape(n_sum, -1)
-    return np.dot(at, bt).reshape([a.shape[i] for i in free_a] + [b.shape[i] for i in free_b])
+    # (the summed pairs may be taken in any order: the one that lets the larger operand, or both, enter the matrix
+    #  product as it is, i.e. as a C- or F-ordered matrix view without the transposed copy)
+    best = None
+    for order in (sorted(range(len(axes_a)), key=lambda i: axes_a[i]), sorted(range(len(axes_b)), key=lambda i: axes_b[i])):
+        sa, sb = [axes_a[i] for i in order], [axes_b[i] for i in order]
+        A, B = _as_matrix(a, free_a, sa), _as_matrix(b, sb, free_b)
+        copied = (0 if A is not None else a.size) + (0 if B is not None else b.size)
+        if best is None or copied < best[0]:
+            best = (copied, sa, sb, A, B)
+    _, sa, sb, A, B = best
+    TENSORDOT_STATS["calls"] += 1
+    if A is None:
+        A = transpose_copy(a, free_a + sa).reshape(-1, n_sum)
+        TENSORDOT_STATS["copied"] += a.nbytes
+    else:
+        TENSORDOT_STATS["avoided"] += a.nbytes
+    if B is None:
+        B = transpose_copy(b, sb + free_b).reshape(n_sum, -1)
+        TENSORDOT_STATS["copied"] += b.nbytes
+    else:
+        TENSORDOT_STATS["avoided"] += b.nbytes
+    return np.dot(A, B).reshape([a.shape[i] for i in free_a] + [b.shape[i] for i in free_b])
+
+
+# bytes of the tensordot operands copied into the matrix layout and of those used as they are (XR_TENSORDOT_STATS=1
+# prints them at exit)
+TENSORDOT_STATS = {"calls": 0, "copied": 0, "avoided": 0}
+if os.environ.get("XR_TENSORDOT_STATS", "") == "1":
+    import atexit
+    atexit.register(lambda: print(f"TENSORDOT STATS: {TENSORDOT_STATS['calls']} calls, operands copied "
+                                  f"{TENSORDOT_STATS['copied'] / 1e9:.2f} GB, used as they are "
+                                  f"{TENSORDOT_STATS['avoided'] / 1e9:.2f} GB", flush=True))
+
+
+def _as_matrix(x, rows, cols):
+    """x as the (rows, cols) matrix without a copy if its memory order allows it (C order: the rows axes, then the
+    cols axes; or the reverse, as the transposed view of an F-ordered matrix), otherwise None"""
+    if not x.flags.c_contiguous:
+        return None
+    n_r = int(np.prod([x.shape[i] for i in rows], dtype=np.int64))
+    n_c = int(np.prod([x.shape[i] for i in cols], dtype=np.int64))
+    # (axes of length 1 do not change the memory order)
+    order = [i for i in range(x.ndim) if x.shape[i] != 1]
+    r = [i for i in rows if x.shape[i] != 1]
+    c = [i for i in cols if x.shape[i] != 1]
+    if r + c == order:
+        return x.reshape(n_r, n_c)
+    if c + r == order:
+        return x.reshape(n_c, n_r).T
+    return None
 
 
 transpose = np.transpose

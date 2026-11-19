@@ -31,6 +31,7 @@ diagram itself contracts it with B's piece.
 """
 
 import itertools
+import os
 import numpy as np
 
 from qode.util import struct, timer
@@ -79,7 +80,7 @@ class ProbeProvider(StreamedDensities):
                 sizes.setdefault(l, n)
         return tuple(sizes[l] for l in out)
 
-    def _active(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped):
+    def _active(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, slot_orbitals=None):
         # (density slots that are outputs are restricted to the active orbitals here, see _add_term)
         sizes = {0: self._P if self._mode == "compute" else 1, 1: 1}
         for l in orb_labels:
@@ -304,13 +305,23 @@ class EmbeddedHamiltonian:
         self._diagonal = D
         return D
 
+    def _drop_open_engines(self):
+        """hummr's engines of the open contractions hold the trial vectors of one sigma, which do not recur: dropped
+        after every sigma (they held most of the memory of the phenalenyl Davidson sweeps, see dropOpenEngines)"""
+        drop = getattr(self.fragment._engine, "drop_open_engines", None)
+        if drop is not None and os.environ.get("XR_DROP_OPEN", "1") != "0":    # (XR_DROP_OPEN=0: the old behavior)
+            drop()
+
     def dimer_terms(self, x, transpose=False):
         """the contributions of the individual dimer terms to H^eff x (transpose: (H^eff)^T x), for the density-matrix
         perturbation (generator, one dim_a x dim_b array at a time)"""
-        for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
-            y = np.zeros((self.dim_a, self.dim_b))
-            self._add_dimer_term(y, x, term, a_bra, a_ket, b_ket, T, transpose)
-            yield y
+        try:
+            for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
+                y = np.zeros((self.dim_a, self.dim_b))
+                self._add_dimer_term(y, x, term, a_bra, a_ket, b_ket, T, transpose)
+                yield y
+        finally:
+            self._drop_open_engines()
 
     def _add_dimer_term(self, y, x, term, a_bra, a_ket, b_ket, T, transpose):
         """y += (one dimer term of H^eff) x, or its transpose"""
@@ -341,6 +352,7 @@ class EmbeddedHamiltonian:
             sigma[rows] += self._open(term, trial, T, True)
         for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
             self._add_dimer_term(sigma, x, term, a_bra, a_ket, b_ket, T, False)
+        self._drop_open_engines()
         return sigma
 
     def sigma_T(self, x):
@@ -355,6 +367,7 @@ class EmbeddedHamiltonian:
             sigma[rows] += self._open(term, trial, T, True, transpose=True)
         for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
             self._add_dimer_term(sigma, x, term, a_bra, a_ket, b_ket, T, True)
+        self._drop_open_engines()
         return sigma
 
     def states_to_csf(self, states_a, d):

@@ -16,7 +16,15 @@
 #    along with QodeApplications.  If not, see <http://www.gnu.org/licenses/>.
 #
 
+import heap
 import numpy
+import os as _os
+import time as _time
+
+# XR_DIAGRAM_PROFILE=1: wall time per diagram name in _evaluate_block, split into the block lookup (the diagram's
+# contraction incl. the pre-contractions it triggers first) and the accumulation into the sector block
+# (diagram name -> [calls, lookup s, accumulation s, largest block bytes]; reset/read by the caller)
+DIAGRAM_PROFILE = {} if _os.environ.get("XR_DIAGRAM_PROFILE", "") == "1" else None
 from qode.util import recursive_looper, compound_range
 
 def _can_couple_to_target(multiplicities, target_mult):
@@ -142,6 +150,15 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                     ):
                         return
                 block = None
+                # (result seen with the bra and ket axes of all fragments, as a view; None if that view would need a
+                #  copy, or for the determinant variants and blocks with spectator fragments: then the general path)
+                direct = None
+                if not (bra_det or ket_det) and len(frags) == n_frag:
+                    direct = result.view()
+                    try:
+                        direct.shape = tuple(n_states_i + n_states_j)
+                    except AttributeError:
+                        direct = None
                 for diagram in active_diagrams:
                     timings.start()
                     #diagram_block = op_blocks[tuple(m[x] for x in frags)][tuple(subsys_transitions[x] for x in frags)][diagram]
@@ -149,8 +166,24 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                     subsys_chgs = tuple((chg_i, chg_j) for ((chg_i,_),(chg_j,_)) in subsys_trans_frags)
                     subsys_mults = tuple((mult_i, mult_j) for ((_,mult_i),(_,mult_j)) in subsys_trans_frags)
                     
+                    if DIAGRAM_PROFILE is not None:
+                        _t0 = _time.perf_counter()
                     diagram_block = op_blocks[tuple(m[x] for x in frags)][subsys_chgs][subsys_mults][diagram]
+                    if DIAGRAM_PROFILE is not None and diagram_block is not None:
+                        diagram_block = numpy.asarray(diagram_block)
+                        _t1 = _time.perf_counter()
+                        _prof = DIAGRAM_PROFILE.setdefault(diagram, [0, 0.0, 0.0, 0])
+                        _prof[0] += 1
+                        _prof[1] += _t1 - _t0
+                        _prof[3] = max(_prof[3], diagram_block.nbytes)
                     timings.record("block evaluation")
+                    if diagram_block is not None and direct is not None:
+                        # all fragments active (the dimer blocks): the einsum below would be a plain copy into a
+                        # zeroed block, added to result after; add the diagram block into result directly instead
+                        db = numpy.asarray(diagram_block)
+                        if db.shape == direct.shape:
+                            direct += db
+                            continue
                     if diagram_block is not None:
                         if block is None:
                             if bra_det:
@@ -174,6 +207,8 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                                     operands.append(numpy.asarray(rho[m[x]]['overlap'][chg_x][mult_x]))
                                     subscripts.append(bra_l[x] + ket_l[x])
                             block += numpy.einsum(",".join(subscripts) + "->" + "".join(bra_l + ket_l), *operands)
+                            if DIAGRAM_PROFILE is not None:
+                                DIAGRAM_PROFILE[diagram][2] += _time.perf_counter() - _t1
                             continue
                         for J in compound_range([range(n) for n in n_states_j], inactive=frags):    # with frags of interest inactive, i vs j does not matter here
                             for frag in frags:  J[frag] = full
@@ -287,6 +322,13 @@ def monomer_matrix(
     return Matrix
 
 
+try:
+    import bridge_parallel
+except ImportError:
+    bridge_parallel = None
+_unit_call = [0]    # (XR_UNIT_TIMES: the index of the dimer_matrix call)
+
+
 def dimer_matrix(
     op_blocks,
     active_diagrams,
@@ -296,10 +338,20 @@ def dimer_matrix(
     bra_det=False,
     ket_det=False,
     symmetric=False,
+    sink=None,
 ):
     # This code is restricted specifically to dimer (sub)systems
+    # sink: the full matrix is not formed; every evaluated sector block is handed to sink(Ibeg, Iend, Jbeg, Jend, block)
+    #       (rows and columns of the block in the matrix ordering) and None is returned.  With symmetric, the block
+    #       below the diagonal is handed over as the transpose of the one above, and a diagonal block symmetrized from
+    #       its upper triangle, as in the matrix (see bridge_assembly, projected assembly)
     # symmetric: the matrix is symmetric (e.g. the order-k terms of S2 between the same bra and ket states), so only the
     #            blocks with bra offset <= ket offset are evaluated and the others are filled with their transposes
+    # active_diagrams None: op_blocks is a list of (op_blocks, active_diagrams) over the same densities, whose sum is
+    #            evaluated in one pass over the sector blocks (the pre-contractions of all of them for a fragment
+    #            transition are then requested together, see hummr_dens/streamed.py _kernel_batched)
+    terms_list = list(op_blocks) if active_diagrams is None else [(op_blocks, active_diagrams)]
+    op_blocks = terms_list[0][0]
     rho1, rho2 = (
         op_blocks.densities[m]
         for m in subsys_indices
@@ -334,7 +386,7 @@ def dimer_matrix(
         Ibeg += dim_bra
         Jbeg += dim_ket
 
-    Matrix = numpy.zeros((Ibeg, Jbeg))
+    Matrix = numpy.zeros((Ibeg, Jbeg)) if sink is None else None
 
     #
     # Fill every allowed bra/ket sector, looping over the transitions of the first fragment outside and the ones of
@@ -344,11 +396,35 @@ def dimer_matrix(
     #
     sectors1 = list(dict.fromkeys(sec1 for sec1, _ in dimer_sectors))
     sectors2 = list(dict.fromkeys(sec2 for _, sec2 in dimer_sectors))
-    release = getattr(op_blocks, "release_intermediates", None)
+    releases = [r for r in (getattr(ob, "release_intermediates", None) for ob, _ in terms_list) if r is not None]
 
+    # (bridge_parallel: inside a region of forked workers, every transition of the first fragment is one unit of
+    #  work, evaluated by the worker that claims it; the matrix or sink of each worker gets its share, summed after)
+    #  (static schedule: the same owner of a transition in every call of the stage, see bridge_parallel.owns)
+    in_region = bridge_parallel is not None and bridge_parallel.in_region()
     for bra_sec1 in sectors1:
         for ket_sec1 in sectors1:
             (bra_chg1, bra_mult1), (ket_chg1, ket_mult1) = bra_sec1, ket_sec1
+            if in_region and not bridge_parallel.owns("weak", (bra_sec1, ket_sec1)):
+                continue
+            if bridge_parallel is not None and bridge_parallel._unit_log is not None:
+                nB = sum(rho2['n_states_bra'][b2[0]][b2[1]] * rho2['n_states'][k2[0]][k2[1]] for b2 in sectors2 for k2 in sectors2
+                         if (bra_chg1, b2[0], bra_mult1, b2[1]) in bra_offsets and (ket_chg1, k2[0], ket_mult1, k2[1]) in ket_offsets)
+                prov = next((v.provider for v in rho1.values() if hasattr(v, "provider")), None)
+                csf = (lambda st, c, m: len(st[c][m][0]) if prov is not None and st.get(c, {}).get(m) else 0)
+                try:
+                    from hummr_dens import streamed as _st
+                    label = repr(_st.KERNEL_CONTEXT[0])
+                except ImportError:
+                    label = ""
+                bridge_parallel.unit_start("weak", (bra_sec1, ket_sec1), call=_unit_call[0], label=label,
+                                           nA=rho1['n_states_bra'][bra_chg1][bra_mult1] * rho1['n_states'][ket_chg1][ket_mult1],
+                                           nAb=rho1['n_states_bra'][bra_chg1][bra_mult1], nAk=rho1['n_states'][ket_chg1][ket_mult1],
+                                           csfAb=csf(prov.bra, bra_chg1, bra_mult1) if prov is not None else 0,
+                                           csfAk=csf(prov.ket, ket_chg1, ket_mult1) if prov is not None else 0,
+                                           dN=ket_chg1 - bra_chg1, nB=nB, nBpairs=sum(1 for b2 in sectors2 for k2 in sectors2
+                                               if (bra_chg1, b2[0], bra_mult1, b2[1]) in bra_offsets and (ket_chg1, k2[0], ket_mult1, k2[1]) in ket_offsets),
+                                           symmetric=bool(symmetric), n_terms=sum(len(d) for _, d in terms_list))
 
             for bra_sec2 in sectors2:
                 for ket_sec2 in sectors2:
@@ -366,30 +442,47 @@ def dimer_matrix(
                     if symmetric and Ibeg > Jbeg:
                         continue
 
-                    result = Matrix[Ibeg:Iend, Jbeg:Jend]
+                    result = Matrix[Ibeg:Iend, Jbeg:Jend] if sink is None else numpy.zeros((Iend - Ibeg, Jend - Jbeg))
 
                     subsys_transitions = [
                         (bra_sec1, ket_sec1),
                         (bra_sec2, ket_sec2),
                     ]
 
-                    for frag_order in active_diagrams:
+                    for blocks_t, diagrams_t in terms_list:
+                        for frag_order in diagrams_t:
 
-                        _evaluate_block(
-                            result,
-                            op_blocks,
-                            frag_order,
-                            active_diagrams[frag_order],
-                            subsys_indices,
-                            subsys_transitions,
-                            timings,
-                            bra_det=bra_det,
-                            ket_det=ket_det,
-                        )
+                            _evaluate_block(
+                                result,
+                                blocks_t,
+                                frag_order,
+                                diagrams_t[frag_order],
+                                subsys_indices,
+                                subsys_transitions,
+                                timings,
+                                bra_det=bra_det,
+                                ket_det=ket_det,
+                            )
+                    if sink is not None:
+                        if symmetric and Ibeg == Jbeg:
+                            result = numpy.triu(result) + numpy.triu(result, 1).T
+                        sink(Ibeg, Iend, Jbeg, Jend, result)
+                        if symmetric and Ibeg < Jbeg:
+                            sink(Jbeg, Jend, Ibeg, Iend, result.T)
+                        result = None
 
-            if release is not None:
+            for release in releases:
                 release(subsys_indices[0], (bra_sec1, ket_sec1))
+            if releases:
+                heap.trim()    # (the freed intermediates back to the system, see heap.py)
 
+    if bridge_parallel is not None:
+        bridge_parallel.unit_stop()
+        _unit_call[0] += 1
+    if sink is not None:
+        if symmetric and bra_offsets != ket_offsets:
+            raise ValueError("dimer_matrix: symmetric requires the same bra and ket sectors")
+        return None
     if symmetric:
         if Matrix.shape[0] != Matrix.shape[1] or bra_offsets != ket_offsets:
             raise ValueError("dimer_matrix: symmetric requires the same bra and ket sectors")

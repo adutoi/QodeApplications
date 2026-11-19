@@ -17,30 +17,51 @@
 #
 
 import numpy
-import tensorly
 import multiprocessing
 from qode.util           import sort_eigen, indented
 from qode.util.PyC       import Double
-from qode.math.tensornet import tl_tensor, _tensor_sum, raw
+from qode.math.tensornet import evaluate
+from qode.math.permute   import permutations_by_parity
 from qode.many_body.fermion_field import field_op
-import compress
+import XR_tensor
+import compress_frags
 
 # states[n].coeffs  = [numpy.array, numpy.array, . . .]   One (effectively 1D) array of coefficients per n-electron state
 # states[n].configs = [int, int, . . . ]                  Each int represents a configuration (has the same length as arrays in list above)
 
 
 
-def _tens_wrap(tensor):
-    return tl_tensor.init(tensorly.tensor(tensor, dtype=Double.tensorly))
-
 def _vec(i, length):
     v = numpy.zeros((length,), dtype=Double.numpy, order="C")
     v[i] = 1
-    return _tens_wrap(v)
+    return XR_tensor.init(v)
 
 def _compress(args):
     rho_ij, op_string, bra_chg, ket_chg, i, j, n_bras, n_kets, compress_args, natural_orbs, antisymm_abstract = args
-    return i, n_bras, j, n_kets, compress.compress(rho_ij, op_string, bra_chg, ket_chg, i, j, compress_args, natural_orbs, antisymm_abstract, _tens_wrap)
+    return i, n_bras, j, n_kets, compress_frags.compress(rho_ij, op_string, bra_chg, ket_chg, i, j, compress_args, natural_orbs, antisymm_abstract)
+
+# The antisymmetrize flag to field_op.build_densities takes forever, so set it to False and run this instead.
+def _antisymmetrize(antisymmetrize, tensor, op_string):
+    if antisymmetrize:    # burying the "if" in here cleans up the calling code
+        c_count = op_string.count("c")
+        a_count = op_string.count("a")
+        c_indices = list(range(0,       c_count        ))
+        a_indices = list(range(c_count, c_count+a_count))
+        c_perms = permutations_by_parity(c_indices)
+        a_perms = permutations_by_parity(a_indices)
+        result = XR_tensor.zeros()    # takes its shape from summed terms
+        for perm in c_perms[0]:    # all the + permutations of c indices
+            result += tensor(*(perm+a_indices))
+        for perm in c_perms[1]:    # all the - permutations of c indices
+            result -= tensor(*(perm+a_indices))
+        tensor = evaluate(result)      # this "layering/nesting" of the c and a permutations is ...
+        result = XR_tensor.zeros()     # ... more efficient than doing one big sum for both at the same time
+        for perm in a_perms[0]:    # all the + permutations of a indices
+            result += tensor(*(c_indices+perm))
+        for perm in a_perms[1]:    # all the - permutations of a indices
+            result -= tensor(*(c_indices+perm))
+        tensor = evaluate(result)
+    return tensor
 
 
 
@@ -70,8 +91,8 @@ def _build_tensors(states, n_orbs, n_elec_0, op_strings, thresh, options, printo
                     if op_string not in densities:  densities[op_string] = {}
                     #printout("  ", bra_chg, ket_chg, op_string)
                     # bit of a waste here ... computes i<j and i>j for chg_diff=0
-                    rho = field_op.build_densities(op_string, n_orbs, bra_coeffs, ket_coeffs, bra_configs, ket_configs, thresh, wisdom=None, antisymmetrize=antisymm_numerical, printout=indented(printdent), n_threads=n_threads)
-                    densities[op_string][bra_chg,ket_chg] = [[_tens_wrap(rho_ij) for rho_ij in rho_i] for rho_i in rho]
+                    rho = field_op.build_densities(op_string, n_orbs, bra_coeffs, ket_coeffs, bra_configs, ket_configs, thresh, wisdom=None, antisymmetrize=False, printout=indented(printdent), n_threads=n_threads)
+                    densities[op_string][bra_chg,ket_chg] = [[_antisymmetrize(antisymm_numerical, XR_tensor.init(rho_ij), op_string) for rho_ij in rho_i] for rho_i in rho]
 
     printout("Postprocessing/compressing ...")
 
@@ -82,18 +103,18 @@ def _build_tensors(states, n_orbs, n_elec_0, op_strings, thresh, options, printo
             rho = densities["ca"][chg,chg]              # bra/ket charges must be the same for this string ...
             natural_orbs_chg = []
             for i in range(len(rho)):                   # ... which means the number of bras and kets are the same
-                rho_ii = numpy.array(raw(rho[i][i]), dtype=Double.numpy, order="C")
+                rho_ii = numpy.array(XR_tensor.raw(rho[i][i]), dtype=Double.numpy, order="C")
                 #printout(chg, i, "deviation from symmetric:", numpy.linalg.norm(rho_ii - rho_ii.T))
                 evals, evecs = sort_eigen(numpy.linalg.eigh(rho_ii), order="descending")
-                natural_orbs_chg += [_tens_wrap(evecs)]
+                natural_orbs_chg += [XR_tensor.init(evecs)]
             natural_orbs[chg] = natural_orbs_chg
 
     for op_string in densities:
         for bra_chg,ket_chg in densities[op_string]:
             printdent(op_string, bra_chg, ket_chg)
             rho = densities[op_string][bra_chg,ket_chg]
-            temp_ij = _tensor_sum()
-            temp_ji = _tensor_sum()
+            temp_ij = XR_tensor.zeros()    # takes its shape from summed terms
+            temp_ji = XR_tensor.zeros()    # takes its shape from summed terms
             #
             arguments = []
             n_bras = len(rho)
@@ -101,7 +122,7 @@ def _build_tensors(states, n_orbs, n_elec_0, op_strings, thresh, options, printo
                 n_kets = len(rho_i)
                 for j,rho_ij in enumerate(rho_i):
                     if bra_chg!=ket_chg or i>=j:
-                        #rho_ij = compress.compress(rho_ij, op_string, bra_chg, ket_chg, i, j, options.compress, natural_orbs, antisymm_abstract, _tens_wrap)
+                        #rho_ij = compress_frags.compress(rho_ij, op_string, bra_chg, ket_chg, i, j, options.compress, natural_orbs, antisymm_abstract)
                         arguments += [(rho_ij, op_string, bra_chg, ket_chg, i, j, n_bras, n_kets, options.compress, natural_orbs, antisymm_abstract)]
             if pool is None:
                 values = [_compress(args) for args in arguments]
@@ -130,7 +151,7 @@ def _build_tensors(states, n_orbs, n_elec_0, op_strings, thresh, options, printo
     densities["n_elec"]   = {chg:(n_elec_0-chg)          for chg in states}
     densities["n_states"] = {chg:len(states[chg].coeffs) for chg in states}
 
-    printout("Writing to hard drive ...")
+    printout("Done building densities ...")
     return densities
 
 def build_tensors(frags, op_strings, thresh=1e-10, options=None, printout=print, n_threads=1):

@@ -19,7 +19,7 @@
 import numpy as np
 from sympy import Rational
 from sympy.physics.quantum.cg import CG
-from densities import _tens_wrap
+import XR_tensor
 
 
 def multiplicity_iterator(second_layer):
@@ -228,14 +228,14 @@ def build_reverse_density_spin_adapt(
 
     #print(rev_op_string, (chg_b, chg_a), reverse_channel)
 
-    # since np.transpose is a view and _tens_wrap builds a tensornet
+    # since np.transpose is a view and XR_tensor.init builds a tensornet
     # tensor, the tensor is not copied this way. Is this true, or is
-    # it still copied during the _tens_wrap?
+    # it still copied during the XR_tensor.init?
     # TODO: Check the above assumption.
     densities[rev_op_string].setdefault(
             (chg_b, chg_a),
             {}
-        )[reverse_channel] = parity_factor * _tens_wrap(
+        )[reverse_channel] = parity_factor * XR_tensor.init(
             np.transpose(
                 data,
                 (1, 0, *rev_indices),

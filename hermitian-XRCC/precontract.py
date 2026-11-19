@@ -15,6 +15,7 @@
 #    You should have received a copy of the GNU General Public License
 #    along with QodeApplications.  If not, see <http://www.gnu.org/licenses/>.
 #
+import os
 from collections import OrderedDict
 import numpy
 import tensorly
@@ -40,6 +41,8 @@ SMALL_UNBOUNDED_BYTES = 1 << 20
 SMALL_CACHE_BYTES = 1 << 30
 _small = OrderedDict()    # (id(storage), indices) -> (storage, bytes)
 _small_bytes = 0
+_unbounded_bytes = 0      # (diagnostics: bytes of the cached intermediates at most SMALL_UNBOUNDED_BYTES, ever stored)
+_unbounded_count = 0
 
 def set_small_cache_limit(n_bytes):
     """byte limit of the cached intermediates with few orbital indices above SMALL_UNBOUNDED_BYTES"""
@@ -75,13 +78,27 @@ def release_large(owner, fragment, transition):
     for key in [key for key, (_, _, o, f, t) in _large.items() if o is owner and f == fragment and t == transition]:
         _remove_large(key)
 
+# XR_PRECON_STATS=1: per label, the computed intermediates (calls, recomputations of keys computed before, bytes,
+# seconds), printed at exit (diagnostics of the cache policy)
+PRECON_STATS = os.environ.get("XR_PRECON_STATS", "") == "1"
+_stats = {}
+_seen = set()
+if PRECON_STATS:
+    import atexit, time as _time
+    @atexit.register
+    def _print_stats():
+        print("precontraction stats (label: calls, recomputed, GB computed, GB recomputed, s, s recomputed, max shape):")
+        for k, v in sorted(_stats.items(), key=lambda kv: -kv[1][4])[:40]:
+            print(f"  {k}: {v[0]} {v[1]} {v[2]/1e9:.2f} {v[3]/1e9:.2f} {v[4]:.1f} {v[5]:.1f} {v[6]}")
+
 class cached_if_small(object):
-    def __init__(self, rule, owner=None, fragment=None):
+    def __init__(self, rule, owner=None, fragment=None, label=None):
+        self.label = label
         self.rule = rule
         self.storage = {}
         self.owner, self.fragment = owner, fragment
     def __call__(self, *indices):
-        global _large_bytes, _small_bytes
+        global _large_bytes, _small_bytes, _unbounded_bytes, _unbounded_count
         if indices in self.storage:
             key = (id(self.storage), indices)
             if key in _large:
@@ -89,7 +106,17 @@ class cached_if_small(object):
             elif key in _small:
                 _small.move_to_end(key)
             return self.storage[indices]
+        if PRECON_STATS:
+            t0 = _time.time()
         result = self.rule(*indices)
+        if PRECON_STATS and result is not None:
+            dt, nb = _time.time() - t0, 8 * int(numpy.prod(result.shape))
+            k = (self.label, self.fragment, len(result.shape) - 2)
+            v = _stats.setdefault(k, [0, 0, 0, 0, 0.0, 0.0, ()])
+            rep = (id(self.owner), self.label, self.fragment, indices) in _seen
+            _seen.add((id(self.owner), self.label, self.fragment, indices))
+            v[0] += 1; v[1] += rep; v[2] += nb; v[3] += nb * rep; v[4] += dt; v[5] += dt * rep
+            if nb > 8 * int(numpy.prod(v[6] or (0,))): v[6] = tuple(result.shape)
         if result is None or len(result.shape) - 2 <= MAX_CACHED_ORB_INDICES:
             self.storage[indices] = result
             n_bytes = 0 if result is None else 8 * int(numpy.prod(result.shape))
@@ -97,6 +124,9 @@ class cached_if_small(object):
                 _small[(id(self.storage), indices)] = (self.storage, n_bytes)
                 _small_bytes += n_bytes
                 _trim_small()
+            else:
+                _unbounded_bytes += n_bytes
+                _unbounded_count += 1
         elif self.owner is not None and LARGE_CACHE_BYTES > 0:
             # indices: (chg_i, chg_j, mult_bra, mult_ket, rank2, restr_ca, path, views)
             key = (id(self.storage), indices)
@@ -205,7 +235,7 @@ def precontract(densities, integrals, timings):
             ranges_with_mults = [densities_m["n_states"].keys()]*2 + [unique_mults]*2 + [possible_rank2] + [possible_restr_ca] + [None]*2
             if getattr(getattr(densities_m.get(rho_type), "provider", None), "uncached", False):
                 return dynamic_array(contract_rho_int_m, ranges_with_mults)    # e.g. the probe of embedded.py
-            return dynamic_array(cached_if_small(contract_rho_int_m, owner, indices[0]), ranges_with_mults)
+            return dynamic_array(cached_if_small(contract_rho_int_m, owner, indices[0], label), ranges_with_mults)
 
         def contract_rho_rho_int(*indices):
             raise NotImplementedError

@@ -87,6 +87,10 @@ class DensBackend:
                 for chg, mults in frag[5](frag_engine).items():
                     for mult in mults:
                         requested.setdefault(chg, {}).setdefault(mult, 1)
+                # (the intermediate sectors of the extra charges as well: the densities between the weak parts, e.g.
+                #  ccaa within the charge +3 weak parts of Cu2+ states, resolve the identity over all multiplicities of
+                #  those charges)
+                requested = frag_engine.with_intermediate_sectors(requested)
             states = frag_engine.get_states(requested)
             states = {chg: {mult: vecs for mult, vecs in by_mult.items() if mult in roots.get(chg, {})}
                       for chg, by_mult in states.items() if chg in roots}

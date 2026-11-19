@@ -20,7 +20,7 @@ import h5py
 import numpy as np
 import struct
 from pathlib import Path
-from densities import _tens_wrap
+import XR_tensor
 import tensorly as tl
 
 # lible (which is the hummr integral backend) and psi4
@@ -167,11 +167,11 @@ def load_densities_hdf5(filename):
                 if rev_op_string != dens_name:
                     indices = tuple(p+2 for p in range(len(dens_name)))
                     rev_indices = tuple(reversed(indices))
-                    densities[rev_op_string][(chg_b, chg_a)] = _tens_wrap(
+                    densities[rev_op_string][(chg_b, chg_a)] = XR_tensor.init(
                         np.transpose(data, (1, 0, *rev_indices))
                     )
 
-                top_map[chg_tuple] = _tens_wrap(data)
+                top_map[chg_tuple] = XR_tensor.init(data)
 
             densities[dens_name] = top_map
 

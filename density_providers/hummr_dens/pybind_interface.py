@@ -31,18 +31,18 @@ from sympy.physics.quantum.cg import CG
 from qode.util.PyC import Double
 from qode.math.tensornet import tl_tensor
 from dens_util import multiplicity_iterator, reversed_densities_spin_adapt
-from densities import _tens_wrap
+import XR_tensor
 
 
 def _tens_wrap_view(data):
     """
-    Like densities._tens_wrap, but without copying for the numpy backend (tensorly.tensor is np.array there,
+    Like XR_tensor.init, but without copying for the numpy backend (tensorly.tensor is np.array there,
     which always copies, also turning transposed views into contiguous copies).  tensornet never modifies the
     raw tensors in place, so the densities and their reversed partners can share the data.
     """
     if tensorly.get_backend() == "numpy":
         return tl_tensor.init(np.asarray(data, dtype=Double.numpy))
-    return _tens_wrap(data)
+    return XR_tensor.init(data)
 
 
 StateRoots = Dict[int, Dict[int, int]]

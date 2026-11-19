@@ -49,10 +49,40 @@ def corresponding_rotations(S_AB):
     return U[:, order], Vt.T[:, order], s[order]
 
 
+def corresponding_rotations_general(S_AB, n_strong=0):
+    """
+    (R_A, R_B, s) for two fragments with different active spaces, S_AB (n_A x n_B): the corresponding orbitals in the
+    order [weak pairs (increasing s)] [the unpaired orbitals of the larger fragment (s = 0)] [the n_strong strongest pairs
+    (increasing s)], so that the weak pair j (j < n_pairs - n_strong) is orbital j on both fragments and the strong pairs
+    are the last orbitals of both (as the genealogical CSFs of the splitting require); s: the n_pairs = min(n_A, n_B)
+    pair overlaps, increasing.  For n_A = n_B the same as corresponding_rotations
+    """
+    U, s, Vt = np.linalg.svd(S_AB)
+    n_p = min(S_AB.shape)
+    order = np.argsort(s, kind="stable")
+    weak, strong = order[:n_p - n_strong], order[n_p - n_strong:]
+    V = Vt.T
+    R_A = np.hstack([U[:, weak], U[:, n_p:], U[:, strong]])
+    R_B = np.hstack([V[:, weak], V[:, n_p:], V[:, strong]])
+    return R_A, R_B, s[order]
+
+
+def paired_overlap(sigma, n_A, n_B, n_strong=0):
+    """the inter-fragment active overlap of the corresponding orbitals of corresponding_rotations_general (n_A x n_B)"""
+    n_p = len(sigma)
+    S = np.zeros((n_A, n_B))
+    for j in range(n_p - n_strong):
+        S[j, j] = sigma[j]
+    for i in range(n_strong):
+        S[n_A - n_strong + i, n_B - n_strong + i] = sigma[n_p - n_strong + i]
+    return S
+
+
 def valence_overlap(ints, frags, n_core, n_act):
     """the inter-fragment block of the core-projected valence overlap (active orbitals of frags[0] x frags[1])"""
     S = np.asarray(raw(ints[0].S[frags[0], frags[1]]))
-    return S[n_core:n_core + n_act, n_core:n_core + n_act]
+    (cA, cB), (nA, nB) = np.broadcast_to(n_core, 2), np.broadcast_to(n_act, 2)     # (per fragment, or the same)
+    return S[cA:cA + nA, cB:cB + nB]
 
 
 def rotated_mo_coeffs(mo_coeffs, n_core, R):

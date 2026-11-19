@@ -292,7 +292,7 @@ def so_densities(frag, charges, n_elec_ref, types=SO_TYPES):
     then beta, as the spin-orbital integrals of get_ints), in the structure of the density provider with the
     multiplicity None
     """
-    from hummr_dens.pybind_interface import _tens_wrap
+    import XR_tensor
     n = frag.n
     states = so_states(frag, charges)
     op = lambda kind, x: (frag.C if kind == "c" else frag.A)(x % n, x // n)
@@ -310,7 +310,7 @@ def so_densities(frag, charges, n_elec_ref, types=SO_TYPES):
                 for t in reversed(range(len(name))):
                     v = op(name[t], idx[t]) @ v
                 out[(slice(None), slice(None)) + idx] = Vi.T @ v
-            rho.setdefault(name, {})[(ci, cj)] = {(None,) * 5: _tens_wrap(out)}
+            rho.setdefault(name, {})[(ci, cj)] = {(None,) * 5: XR_tensor.init(out)}
     rho["n_states"] = {chg: {None: len(states[chg])} for chg in charges}
     rho["n_states_bra"] = rho["n_states"]
     rho["n_elec"] = {chg: n_elec_ref - chg for chg in charges}

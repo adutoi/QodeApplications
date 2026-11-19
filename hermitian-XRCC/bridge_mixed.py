@@ -44,25 +44,35 @@ import numpy as np
 import opt_einsum as oe
 
 from hummr_dens import fast_np
+from scipy.linalg.blas import dgemm as _dgemm
 
 
 class ByteLRU(object):
     """dict-like cache of arrays with a total size limit (least recently used entries dropped)"""
     def __init__(self, max_bytes):
         self.max_bytes, self.bytes, self.data = max_bytes, 0, OrderedDict()
+        self.hits = self.stored = self.dropped = self.too_large = 0
     def get(self, key, make):
         if key in self.data:
             self.data.move_to_end(key)
+            self.hits += 1
             return self.data[key]
         value = make()
         size = self._size(value)
         if size <= self.max_bytes:
             self.data[key] = value
             self.bytes += size
+            self.stored += 1
             while self.bytes > self.max_bytes:
                 _, old = self.data.popitem(last=False)
                 self.bytes -= self._size(old)
+                self.dropped += 1
+        else:
+            self.too_large += 1
         return value
+    def summary(self):
+        return (f"{self.hits} hits, {self.stored} stored, {self.dropped} dropped, {self.too_large} too large; "
+                f"{len(self.data)} kept, {self.bytes / 1e9:.2f} GB (limit {self.max_bytes / 1e9:.2f} GB)")
     @staticmethod
     def _size(value):
         if value is None:
@@ -96,8 +106,15 @@ class WeakOperators(object):
         """{path: rho (bra, ket, active orbitals in layout order)} in the CG convention, lowering types (n_a >= n_c)"""
         def make():
             from hummr_dens.pybind_interface import cg_factor
-            dens = self.fragment.density_sector(n_c, n_a, 0, bra_sector, ket_sector, list(self.vectors(bra_sector)),
-                                                list(self.vectors(ket_sector)))
+            nb, nk = len(self.vectors(bra_sector)), len(self.vectors(ket_sector))
+            # (XR_BRIDGE_MEMDEBUG: the RSS rise of the hummr call per type, and the largest bra x ket of the type)
+            with _section(f"hummr density_sector n_c {n_c} n_a {n_a}"):
+                dens = self.fragment.density_sector(n_c, n_a, 0, bra_sector, ket_sector,
+                                                    list(self.vectors(bra_sector)), list(self.vectors(ket_sector)))
+            if MEMDEBUG:
+                v = _mem_sizes.setdefault((n_c, n_a), [0, 0, 0])
+                v[0] = max(v[0], nb * nk); v[1] = max(v[1], sum(np.asarray(r).nbytes for r in dens.values()))
+                v[2] += 1
             return {channel[4]: np.asarray(rho) / cg_factor(channel) for channel, rho in dens.items()}
         return self._reduced.get((n_c, n_a, bra_sector, ket_sector), make) if cache else make()
     def element(self, legs, bra_sector, ket_sector, M2b, M2k):
@@ -228,7 +245,19 @@ def _lowering_components(m2s, n_c, n_a, S2b, S2k, M2b, M2k):
     return tuple(out.items())
 
 
-def _layout_density(op, kinds, bsec, ksec, n_w):
+def _layout_density(op, kinds, bsec, ksec, n_w, f=None):
+    if not MIXED_STATS:
+        return _layout_density_impl(op, kinds, bsec, ksec, n_w)
+    import time
+    t0 = time.perf_counter()
+    D = _layout_density_impl(op, kinds, bsec, ksec, n_w)
+    _mixed_stat("open density" + ("" if f is None else f" f{f} {''.join(kinds)}"), (id(op), kinds, bsec, ksec, n_w),
+                time.perf_counter() - t0,
+                sum(v.nbytes for v in D.values()))
+    return D
+
+
+def _layout_density_impl(op, kinds, bsec, ksec, n_w):
     """{path: D (bra, ket, weak orbital of every slot in layout order)} of the strings with these leg kinds, D in the
     convention of weak_components; {} if the strings vanish (hummr does not handle these)"""
     L = len(kinds)
@@ -291,7 +320,19 @@ def _scaled_pair_contract(spec_a, a, spec_b, b, scale_letters, w, out):
     return E.transpose([res.index(l) for l in out])
 
 
-def _contracted_density(op, kinds, roles, J, path, bsec, ksec, n_w, keep=None):
+def _contracted_density(op, kinds, roles, J, path, bsec, ksec, n_w, keep=None, route="single"):
+    if not MIXED_STATS:
+        return _contracted_density_impl(op, kinds, roles, J, path, bsec, ksec, n_w, keep)
+    import time
+    t0 = time.perf_counter()
+    F = _contracted_density_impl(op, kinds, roles, J, path, bsec, ksec, n_w, keep)
+    key = (id(op), kinds, repr(roles), repr(path), bsec, ksec, n_w, None if keep is None else tuple(int(x) for x in keep),
+           _digest(J))
+    _mixed_stat(f"hummr F ({route})", key, time.perf_counter() - t0, 0 if F is None else F.nbytes)
+    return F
+
+
+def _contracted_density_impl(op, kinds, roles, J, path, bsec, ksec, n_w, keep=None):
     """F (bra, ket, weak orbital of every S slot (layout order), axes of J after the H slots): the layout density
     (path) of the strings with these leg kinds, its H slots contracted with the first axes of J (weak orbitals) inside
     hummr, without forming the density; None if the strings vanish.  keep: the weak orbitals of the S slots (the
@@ -333,15 +374,196 @@ def _contracted_density(op, kinds, roles, J, path, bsec, ksec, n_w, keep=None):
 # cc-pVDZ, against about 0.3 s per path for building the open density)
 DENSE_MIN_STRUCTURES, DENSE_MIN_REBUILT = 3, 8
 
+# the per-structure hummr route batches the structures of one call with the same H/S slot pattern of fragment f and
+# path (at least BATCH_MIN_STRUCTURES of them): their J (H slots x the rest) side by side, compressed by their column
+# rank (SVD, singular values above BATCH_RANK_RTOL times the largest), one hummr contraction with the r columns, and
+# F_w = F_Q R_w per structure (exact; speedup_plan_K2_profile.md issue 1: Be2 cc-pVTZ K = 2, 6,564 calls of ~1 s at
+# order 2, ~80 structures per pattern); F_Q is kept for the call if it is at most BATCH_MAX_CHUNKS chunk_bytes,
+# otherwise the structures of the pattern take the per-structure route.  XR_MIXED_BATCH=0 switches it off.
+import os
+BATCH_MIN_STRUCTURES, BATCH_RANK_RTOL, BATCH_MAX_CHUNKS = 2, 1e-14, 4
+BATCH_ENABLED = os.environ.get("XR_MIXED_BATCH", "1") == "1"
+# hummr calls of the per-structure route (batched: structures served by them), printed at exit
+ROUTE_CALLS = {"single": 0, "batched": 0, "batched_structures": 0}
+import atexit
+atexit.register(lambda: any(ROUTE_CALLS.values()) and print("mixed hummr route:", ROUTE_CALLS, flush=True))
+
+# XR_MIXED_STATS=1 (diagnostics): the time of the parts of MixedEvaluator.compute (coefficient blocks, numpy route,
+# per-structure hummr route, final projection), and of the hummr contractions (_contracted_density) and the open
+# layout densities (_layout_density) keyed by their contents (fragment provider, leg kinds, slots, path, sectors,
+# a digest of J): first computations and recomputations of a key computed before (what a memo would save)
+MIXED_STATS = os.environ.get("XR_MIXED_STATS", "") == "1"
+_mixed_seen, _mixed_totals, _mixed_sections = {}, {}, {}
+
+def _mixed_stat(kind, key, dt, n_bytes):
+    rep = "repeat" if key in _mixed_seen else "first"
+    _mixed_seen.setdefault(key, n_bytes)
+    v = _mixed_totals.setdefault((kind, rep), [0, 0.0, 0])
+    v[0] += 1; v[1] += dt; v[2] = max(v[2], n_bytes)
+    if _MIXED_KEYS:
+        # (XR_MIXED_KEYS=<file>: one line per computed result, to count the recomputations across the workers)
+        import json, bridge_parallel
+        with open(_MIXED_KEYS, "a") as fh:
+            fh.write(json.dumps({"w": bridge_parallel.worker_index(), "kind": kind, "key": repr(key), "dt": dt,
+                                 "bytes": n_bytes}) + "\n")
+
+_MIXED_KEYS = os.environ.get("XR_MIXED_KEYS") or None
+# (numpy route: rows of E below this many FLOP are formed for the whole chunk in one matrix product, _contract)
+BATCH_E_FLOPS = float(os.environ.get("XR_MIXED_BATCH_E_FLOPS", "2e7"))
+
+# XR_BRIDGE_MEMDEBUG=1: the RSS above the entry of each _section (sampled every 20 ms by _MemSampler, attributed to
+# all open sections): _mem_sections[name] = [largest rise above the entry, largest RSS within], printed by compute
+MEMDEBUG = os.environ.get("XR_BRIDGE_MEMDEBUG", "") == "1"
+_mem_sections, _sec_stack, _mem_sizes = {}, [], {}
+
+def _rss():
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+@lru_cache(maxsize=None)
+def _weak_scalars(S2, S2s, S2sb, S2k, S2sk, QA, QB, Qb, lA, lB, S2A, S2B, S2Ak, S2Bk):
+    """((2 M of the bridge bra, 2 M of the bridge ket, ((path A, path B), weak x CG scalar), ...), ...) of one spin
+    assignment and one coupling (2 S_w, 2 S_s) of the bra and ket keys: the scalar factors of _coefficient_block,
+    which depend on spin quantum numbers only (the same loops and summation order as before, cached)"""
+    out = []
+    for M2wk in range(-S2k, S2k + 1, 2):
+        M2bk = S2 - M2wk
+        M2w, M2b = M2wk + QA + QB, M2bk + Qb
+        if abs(M2w) > S2s or abs(M2bk) > S2sk or abs(M2b) > S2sb or M2w + M2b != S2:
+            continue
+        cgk0 = cg2(S2k, M2wk, S2sk, M2bk, S2, S2)
+        cgw = cg2(S2s, M2w, S2sb, M2b, S2, S2)
+        if cgk0 == 0.0 or cgw == 0.0:
+            continue
+        weak = {}
+        for M2Ak in range(-S2Ak, S2Ak + 1, 2):
+            M2Bk = M2wk - M2Ak
+            if abs(M2Bk) > S2Bk:
+                continue
+            cgk = cgk0 * cg2(S2Ak, M2Ak, S2Bk, M2Bk, S2k, M2wk)
+            if cgk == 0.0:
+                continue
+            M2A, M2B = M2Ak + QA, M2Bk + QB
+            if abs(M2A) > S2A or abs(M2B) > S2B:
+                continue
+            cgb = cgw * cg2(S2A, M2A, S2B, M2B, S2s, M2w)
+            if cgb == 0.0:
+                continue
+            cA = weak_components(lA, S2A, S2Ak, M2A, M2Ak)
+            cB = weak_components(lB, S2B, S2Bk, M2B, M2Bk)
+            for qA, xa in cA:
+                for qB, xb in cB:
+                    weak[qA, qB] = weak.get((qA, qB), 0.0) + cgk * cgb * xa * xb
+        weak = tuple((q, x) for q, x in weak.items() if x != 0.0)
+        if weak:
+            out.append((M2b, M2bk, weak))
+    return tuple(out)
+
+class _MemSampler(object):
+    def __init__(self, dt=0.02):
+        import threading, time
+        self._stop, self._dt, self._time = False, dt, time
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+    def _run(self):
+        while not self._stop:
+            r = _rss()
+            for frame in list(_sec_stack):
+                if r > frame[2]:
+                    frame[2] = r
+            self._time.sleep(self._dt)
+    def close(self):
+        self._stop = True
+
+class _section(object):
+    """with _section(name): adds the wall time to _mixed_sections[name] (XR_MIXED_STATS) and the RSS rise within it
+    to _mem_sections[name] (XR_BRIDGE_MEMDEBUG)"""
+    def __init__(self, name):
+        self.name = name
+    def __enter__(self):
+        if MIXED_STATS:
+            import time
+            self.t0 = time.perf_counter()
+        if MEMDEBUG:
+            r = _rss()
+            self.frame = [self.name, r, r]
+            _sec_stack.append(self.frame)
+    def __exit__(self, *exc):
+        if MIXED_STATS:
+            import time
+            v = _mixed_sections.setdefault(self.name, [0, 0.0])
+            v[0] += 1; v[1] += time.perf_counter() - self.t0
+        if MEMDEBUG:
+            frame = self.frame
+            frame[2] = max(frame[2], _rss())
+            if _sec_stack and _sec_stack[-1] is frame:
+                _sec_stack.pop()
+            elif frame in _sec_stack:
+                _sec_stack.remove(frame)
+            v = _mem_sections.setdefault(self.name, [0, 0])
+            v[0] = max(v[0], frame[2] - frame[1]); v[1] = max(v[1], frame[2])
+
+def _deep_bytes(x, _seen=None):
+    """the bytes of the numpy arrays in x (nested dicts, lists, tuples; each array once)"""
+    seen = set() if _seen is None else _seen
+    if isinstance(x, np.ndarray):
+        base = x if x.base is None else x.base
+        if id(base) in seen or not isinstance(base, np.ndarray):
+            return 0 if id(base) in seen else x.nbytes
+        seen.add(id(base))
+        return base.nbytes
+    if isinstance(x, dict):
+        return sum(_deep_bytes(v, seen) for v in x.values())
+    if isinstance(x, (list, tuple)):
+        return sum(_deep_bytes(v, seen) for v in x)
+    return 0
+
+def _digest(a):
+    import hashlib
+    a = np.ascontiguousarray(a)
+    return (a.shape, hashlib.blake2b(a.view(np.uint8).ravel(), digest_size=16).digest())
+
+_mixed_counts = {}
+
+def _count(name, *values):
+    v = _mixed_counts.setdefault(name, [0.0] * len(values))
+    for i, x in enumerate(values):
+        v[i] += x
+
+def mixed_stats_report(header=""):
+    if not MIXED_STATS:
+        return
+    for name, v in _mixed_counts.items():
+        print(f"MIXED STATS {header}: {name}: " + ", ".join(f"{x:.6g}" for x in v))
+    print(f"MIXED STATS {header}: parts (calls, wall s; nested: the hummr route contains its hummr calls and densities)")
+    for name, (n, t) in sorted(_mixed_sections.items(), key=lambda kv: -kv[1][1]):
+        print(f"   {name:34s} {n:8d} calls {t:10.1f} s")
+    print(f"MIXED STATS {header}: hummr contractions and open densities by contents (calls, s, largest result MB); "
+          f"distinct keys {len(_mixed_seen)}, {sum(_mixed_seen.values()) / 1e9:.2f} GB for all distinct results")
+    for (kind, rep), (n, t, nb) in sorted(_mixed_totals.items()):
+        print(f"   {kind:24s} {rep:7s} {n:8d} calls {t:10.1f} s  {nb / 1e6:10.1f} MB")
+
+
+# (debugging) XR_MIXED_FILTER: a python expression in kind ("M"/"G"), sig (per H leg "s"/"w" + original fragment,
+# e.g. ("sA", "wB")), m (weak order), nd (number of delta moves), k (overlap factors); only the terms with a true value
+_DEBUG_FILTER = os.environ.get("XR_MIXED_FILTER")
+
+
+def _debug_keep(top):
+    m, _, _, _, (kind, ints), slabels, dlabels = top
+    sig = tuple(("w" if strong is None else "s") + f for _, f, strong in ints)
+    return bool(eval(_DEBUG_FILTER, {}, dict(kind=kind, sig=sig, m=m, nd=len(dlabels), k=len(slabels))))
+
 
 class MixedEvaluator(object):
     """
-    order-resolved H^(m) of the mixed terms (mixed_topologies) of the singlet product states
+    order-resolved H^(m) of the mixed terms (mixed_topologies) of the product states (total spin of the assembly)
         assembly:   bridge_assembly.BridgeAssembly (expansion of the product states, bridge tables, n_val, K)
         weak_ops:   [WeakOperators] of the fragments;  M, G: bridge_assembly.active_integrals;  sigma: increasing, the
                     K strong pairs last (the weak pair j of the active orbital index j)
         orders:     the weak orders m evaluated (default all, the others are zero)
-        memory_budget: bytes (as for the XR builds); 1/8 for the cached (open and contracted) densities and the W,
+        memory_budget: bytes (as for the XR builds); the shares are listed in __init__ (open densities, memo, ...);
                     1/32 for the intermediates formed at a time.  A fragment's density of more than 1/512 per path is
                     contracted per structure over its H slots (the S slots stay open; cached): with numpy from the open
                     density if that has at most 1/32 per path (built once for all structures), otherwise inside hummr
@@ -353,18 +575,67 @@ class MixedEvaluator(object):
     A, density path of B); the W of all structures with the same weak leg kinds are combined with these coefficients
     and contracted once with the two layout densities.
     """
-    def __init__(self, assembly, weak_ops, M, G, sigma, n_act, nmax, memory_budget=8e9, orders=None):
+    def __init__(self, assembly, weak_ops, M, G, sigma, n_act, nmax, memory_budget=8e9, orders=None, memo_bytes=None,
+                 group_bytes=None, open_bytes=None, held_bytes=None):
         self.asm, self.ops, self.M, self.G, self.nmax = assembly, weak_ops, M, G, nmax
         self.K = assembly.K
-        self.n_act, self.n_w, self.sw = n_act, n_act - self.K, np.asarray(sigma[:n_act - self.K])
+        # (per fragment: different fragments have different active spaces; the weak pair j is the active orbital j of
+        #  both, j < n_pairs - K, pair_rotation.corresponding_rotations_general; sigma: the n_pairs pair overlaps)
+        self.n_actf = [int(x) for x in np.broadcast_to(n_act, 2)]
+        self.n_wf = [n - self.K for n in self.n_actf]
+        self.n_act, self.n_w = self.n_actf[0], self.n_wf[0]
+        self.sw = np.asarray(sigma[:len(sigma) - self.K])
         # the weak pairs that couple (sigma above a pair threshold, zero otherwise): with fewer than all, the S slots of
-        # the per-structure routes run over these only (hummr skips the others, the open densities are sliced)
+        # the per-structure routes run over these only (hummr skips the others, the open densities are sliced); always
+        # for fragments with different weak spaces (the S slots then run over the pairs)
         keep = np.flatnonzero(self.sw != 0.0)
-        self.keep = keep if len(keep) < self.n_w else None
+        self.keep = keep if len(keep) < min(self.n_wf) or self.n_wf[0] != self.n_wf[1] else None
+        # (the coupling pairs as a slice when they are a contiguous range, as usual: then the open densities are cut
+        #  on them as views and copied once with the threaded copy, instead of one single-threaded np.take per S axis)
+        self._keep_slice = None
+        if self.keep is not None and len(self.keep) and np.array_equal(self.keep, np.arange(self.keep[0], self.keep[-1] + 1)):
+            self._keep_slice = slice(int(self.keep[0]), int(self.keep[-1]) + 1)
         self.space, self.tables = assembly.tables.space, assembly.tables
         self.orders = set(range(nmax + 1) if orders is None else orders)
         self.chunk_bytes, self.open_bytes, self.dense_bytes = memory_budget / 32, memory_budget / 512, memory_budget / 32
-        self._dens = ByteLRU(memory_budget / 16)
+        if "XR_MIXED_OPEN_BYTES" in os.environ:     # (tests: forces the per-structure hummr route for small densities)
+            self.open_bytes = self.dense_bytes = float(os.environ["XR_MIXED_OPEN_BYTES"])
+        # The shares of memory_budget B (this stage runs after the weak terms, whose caches are released by then):
+        #   memo_bytes (default B/4): the memo of the hummr contractions of the per-structure route (_contracted_memo:
+        #       the batched F_Q and the single F, keyed by their contents).  They depend on one fragment's sector pair
+        #       only but are needed for every transition of the other fragment (Cu2+ 2.50 A K1: 4176 of 5712 batched
+        #       hummr calls, 1054 of 1427 s, were recomputations).  XR_MIXED_MEMO_GB overrides it, 0 switches it off;
+        #   B/4 the open layout densities (_dens; Cu2+ 2.50 A K1 with 1 GB: 2426 of 2853 rebuilt, 136 s);
+        #   B/32 each the contracted densities (_fcache), the W (_wcache) and the bridge factors (_bra_ops);
+        #   B/32 the intermediates formed at a time (chunk_bytes), up to 4 x that for the held densities of A;
+        #   group_bytes (default B/16, up to twice that held): the collected terms of the grouped contraction
+        #       (_flush_group); XR_MIXED_GROUP_MB overrides it, 0 is the term-by-term loop.
+        #   open_bytes (default B/4) the cache of the open layout densities (_dens) and held_bytes (default B/8) the
+        #       open densities of A held for its current transition (_held, mostly the same arrays as in _dens): an
+        #       open density above both was rebuilt for every transition of B (Fe2+/water 2.50 A K1 with B = 30 GB:
+        #       ccaaa up to 14 GB, 1183 of 1822 open densities rebuilt, 1717 s).  XR_MIXED_OPEN_GB and
+        #       XR_MIXED_HELD_GB override them.
+        # In total about 7/8 B plus the live Y and the projection.
+        if memo_bytes is None:
+            memo_bytes = memory_budget / 4
+        if "XR_MIXED_MEMO_GB" in os.environ:
+            memo_bytes = float(os.environ["XR_MIXED_MEMO_GB"]) * 1e9
+        self._memo = ByteLRU(memo_bytes or 0)
+        if open_bytes is None:
+            open_bytes = memory_budget / 4
+        if "XR_MIXED_OPEN_GB" in os.environ:
+            open_bytes = float(os.environ["XR_MIXED_OPEN_GB"]) * 1e9
+        self._dens = ByteLRU(open_bytes)
+        if held_bytes is None:
+            held_bytes = 4 * self.chunk_bytes
+        if "XR_MIXED_HELD_GB" in os.environ:
+            held_bytes = float(os.environ["XR_MIXED_HELD_GB"]) * 1e9
+        self.held_bytes = held_bytes
+        if group_bytes is None:
+            group_bytes = memory_budget / 16
+        if "XR_MIXED_GROUP_MB" in os.environ:
+            group_bytes = float(os.environ["XR_MIXED_GROUP_MB"]) * 1e6
+        self.group_bytes = group_bytes
         self._fcache = ByteLRU(memory_budget / 32)
         self._wcache = ByteLRU(memory_budget / 32)
         self._bra_ops = ByteLRU(memory_budget / 32)       # (bridge legs, bra states, M, ket states, M') -> bridge factors
@@ -410,7 +681,7 @@ class MixedEvaluator(object):
             self._vtb_cache[key] = self.tables.vectors[b, M2][idx] @ self._tb_blocks[sec]
         return self._vtb_cache[key]
     def _density(self, f, kinds, bsec, ksec):
-        return self._dens.get((f, kinds, bsec, ksec), lambda: _layout_density(self.ops[f], kinds, bsec, ksec, self.n_w))
+        return self._dens.get((f, kinds, bsec, ksec), lambda: _layout_density(self.ops[f], kinds, bsec, ksec, self.n_wf[f], f))
     def _weights(self, top):
         """J (the H slots of A, then of B, in layout order) of a topology: weight x integral x delta weights"""
         m, weight, legs, sgroups, (ikind, ints), slabels, dlabels = top
@@ -422,17 +693,35 @@ class MixedEvaluator(object):
             # the legs are in operator order (p, q, s, r), G[p, q, r, s]: axes brought into the leg order
             p, q, s_, r = ints
             I = self.G[fr[p[1]], fr[q[1]], fr[r[1]], fr[s_[1]]].transpose(0, 1, 3, 2)
-        I = I[tuple(slice(0, self.n_w) if strong is None else self.n_w + strong for _, _, strong in ints)]
+        n_wf = self.n_wf
+        I = I[tuple(slice(0, n_wf[fr[f]]) if strong is None else n_wf[fr[f]] + strong for _, f, strong in ints)]
         letters = {"p": "p", "q": "q", "r": "r", "s": "s"}
         S_letters = {"i0": "ij", "i1": "kl"}            # (on A, on B): sum_i sigma_i on both fragments
         ops, specs = [I], ["".join(letters[lab] for lab, _, strong in ints if strong is None)]
         for d in dlabels:
-            ops.append(self.sw); specs.append(letters[d])
-        H_out = "".join(letters[legs[j][2]] for sub in "AB" for j in order if legs[j][0] == sub
-                        and legs[j][2] not in S_letters)
-        return weight * np.einsum(",".join(specs) + "->" + H_out, *ops)
+            # (the delta move: sigma of the pair of the integral's orbital, zero beyond the pairs)
+            n_orig = n_wf[fr[next(f for lab, f, _ in ints if lab == d)]]
+            ops.append(np.pad(self.sw, (0, n_orig - len(self.sw)))); specs.append(letters[d])
+        H_legs = [j for sub in "AB" for j in order if legs[j][0] == sub and legs[j][2] not in S_letters]
+        H_out = "".join(letters[legs[j][2]] for j in H_legs)
+        J = weight * np.einsum(",".join(specs) + "->" + H_out, *ops)
+        if n_wf[0] != n_wf[1]:
+            # a moved leg lands on the other fragment: its axis to that fragment's weak orbitals (beyond the pairs zero)
+            for ax, j in enumerate(H_legs):
+                n = n_wf[fr[legs[j][0]]]
+                if J.shape[ax] > n:
+                    J = np.take(J, range(n), axis=ax)
+                elif J.shape[ax] < n:
+                    J = np.pad(J, [(0, n - J.shape[ax]) if a == ax else (0, 0) for a in range(J.ndim)])
+        return J
     def _on_pairs(self, D, slots):
         """the layout density D (bra, ket, slots) with its S slots (slots[j] == "S") on the coupling pairs only"""
+        if self._keep_slice is not None:
+            idx = [slice(None)] * D.ndim
+            for j, t in enumerate(slots):
+                if t == "S":
+                    idx[2 + j] = self._keep_slice
+            return fast_np.contiguous(D[tuple(idx)]) if any(t == "S" for t in slots) else D
         for j, t in enumerate(slots):
             if t == "S":
                 D = np.take(D, self.keep, axis=2 + j)
@@ -456,6 +745,8 @@ class MixedEvaluator(object):
         for top in mixed_topologies(self.nmax, include_all=select is not None, K=self.K):
             if (select is not None and not select(top)) or top[0] not in self.orders:
                 continue
+            if _DEBUG_FILTER is not None and not _debug_keep(top):
+                continue
             m, _, legs, sgroups = top[:4]
             key = (tuple((l[0], l[1], l[3]) for l in legs), tuple(sgroups))
             if key not in structs:
@@ -473,62 +764,44 @@ class MixedEvaluator(object):
             J = structs[key]["J"]
             J[m] = J[m] + self._weights(top) if m in J else self._weights(top)
         return structs
-    def _coefficient_block(self, key, st, Lb, Lk, quad):
+    def _quad_key(self, Lb, Lk, quad):
+        """the part of the _coefficient_block cache key shared by all structures of one quad (formed once per quad: the
+        tuples of the bra and ket keys were rebuilt for every structure, ~0.6 ms per call, 428212 calls in Fe2+/water
+        2.50 A K1)"""
+        wA, wAk, wB, wBk = quad
+        return (tuple(b[:2] for b in Lb), tuple(k[:2] for k in Lk), wA[1], wB[1], wAk[1], wBk[1],
+                (self.asm.n_val[0] - wAk[0]) % 2)
+    def _coefficient_block(self, key, st, Lb, Lk, quad, qkey=None):
         """{(path A, path B): coefficients (bra keys Lb, ket keys Lk)} of the structure between the bridge x weak states
         of one quad (weak sectors (A, A', B, B')), keys (2 S_s, bridge state, ...): per spin assignment and ket projection,
         the bridge factors of all bridge states are one matrix (_bridge_block), the weak and CG factors a scalar per
         pair of density paths (cached by the structure, the bridge states, the spins and the ket charge parity of A)"""
         wA, wAk, wB, wBk = quad
-        ckey = (key, tuple(b[:2] for b in Lb), tuple(k[:2] for k in Lk), wA[1], wB[1], wAk[1], wBk[1],
-                (self.asm.n_val - wAk[0]) % 2)
+        ckey = (key,) + (self._quad_key(Lb, Lk, quad) if qkey is None else qkey)
         if ckey in self._coef:
             return self._coef[ckey]
         blocks = st["blocks"]
         pA, pB = len(blocks["A"]) % 2, len(blocks["B"]) % 2
         occ_k = np.array([occupation(k[1][0]) + occupation(k[1][1]) for k in Lk])
-        sign_k = st["eps"] * (-1.0) ** (((pA + pB) % 2) * occ_k + pB * (self.asm.n_val - wAk[0]))
+        sign_k = st["eps"] * (-1.0) ** (((pA + pB) % 2) * occ_k + pB * (self.asm.n_val[0] - wAk[0]))
         S2A, S2B, S2Ak, S2Bk = wA[1] - 1, wB[1] - 1, wAk[1] - 1, wBk[1] - 1
+        S2 = self.asm.S2               # the total spin, the stretched component M = S (the singlet: S_w = S_s)
         acc = {}
-        for S2s in sorted({b[0] for b in Lb}):
-            rows = [i for i, b in enumerate(Lb) if b[0] == S2s]
+        # rows / columns grouped by (2 S_w, 2 S_s) of the bra / ket keys (2 S_w, bridge state (c_A, c_B, 2 S_s), ...)
+        for S2s, S2sb in sorted({(b[0], b[1][2]) for b in Lb}):
+            rows = [i for i, b in enumerate(Lb) if (b[0], b[1][2]) == (S2s, S2sb)]
             bras = tuple(Lb[i][1] for i in rows)
-            for S2k in sorted({k[0] for k in Lk}):
-                cols = [i for i, k in enumerate(Lk) if k[0] == S2k]
+            for S2k, S2sk in sorted({(k[0], k[1][2]) for k in Lk}):
+                cols = [i for i, k in enumerate(Lk) if (k[0], k[1][2]) == (S2k, S2sk)]
                 kets = tuple(Lk[i][1] for i in cols)
                 block = np.ix_(rows, cols)
                 for QA, QB, Qb, lA, lB, lb in st["spins"]:
-                    for M2wk in range(-S2k, S2k + 1, 2):
-                        M2w, M2b = M2wk + QA + QB, -M2wk + Qb
-                        if abs(M2w) > S2s or M2b != -M2w:
-                            continue
-                        cgk0 = cg2(S2k, M2wk, S2k, -M2wk, 0, 0)
-                        cgw = cg2(S2s, M2w, S2s, -M2w, 0, 0)
-                        weak = {}
-                        for M2Ak in range(-S2Ak, S2Ak + 1, 2):
-                            M2Bk = M2wk - M2Ak
-                            if abs(M2Bk) > S2Bk:
-                                continue
-                            cgk = cgk0 * cg2(S2Ak, M2Ak, S2Bk, M2Bk, S2k, M2wk)
-                            if cgk == 0.0:
-                                continue
-                            M2A, M2B = M2Ak + QA, M2Bk + QB
-                            if abs(M2A) > S2A or abs(M2B) > S2B:
-                                continue
-                            cgb = cgw * cg2(S2A, M2A, S2B, M2B, S2s, M2w)
-                            if cgb == 0.0:
-                                continue
-                            cA = weak_components(lA, S2A, S2Ak, M2A, M2Ak)
-                            cB = weak_components(lB, S2B, S2Bk, M2B, M2Bk)
-                            for qA, xa in cA:
-                                for qB, xb in cB:
-                                    weak[qA, qB] = weak.get((qA, qB), 0.0) + cgk * cgb * xa * xb
-                        weak = {q: x for q, x in weak.items() if x != 0.0}
-                        if not weak:
-                            continue
-                        T = self._bridge_block(lb, bras, M2b, kets, -M2wk)
+                    for M2b, M2bk, weak in _weak_scalars(S2, S2s, S2sb, S2k, S2sk, QA, QB, Qb, lA, lB,
+                                                         S2A, S2B, S2Ak, S2Bk):
+                        T = self._bridge_block(lb, bras, M2b, kets, M2bk)
                         if not T.any():
                             continue
-                        for q, x in weak.items():
+                        for q, x in weak:
                             if q not in acc:
                                 acc[q] = np.zeros((len(Lb), len(Lk)))
                             acc[q][block] += x * T
@@ -557,13 +830,24 @@ class MixedEvaluator(object):
         """[H^(m)]; select(topology) -> bool restricts the terms (tests)"""
         n = len(products)
         out = [np.zeros((n, n)) for _ in range(self.nmax + 1)]
-        # the product states grouped by (2 S_s, bridge state, weak sector A, weak sector B): C (products, n_A n_B)
-        groups = {}
+        # the product states grouped by (2 S_s, bridge state, weak sector A, weak sector B): C (products, n_A n_B),
+        # stored compact: groups[key] holds the rows of the product states rows_of[key] (ascending) that the key
+        # reaches, the other rows are zero (Cu2+/water 2.50 A K1: 0.53 GB dense, products x all columns)
+        acc = {}
         for P, (S2s, b), (wA, wB), c, xA, xB in self.asm._expansion(products):
-            key = (S2s, b, wA, wB)
-            if key not in groups:
-                groups[key] = np.zeros((n, len(xA) * len(xB)))
-            groups[key][P] += c * np.outer(xA, xB).ravel()
+            rows = acc.setdefault((S2s, b, wA, wB), {})
+            v = c * np.outer(xA, xB).ravel()
+            if P in rows:
+                rows[P] += v
+            else:
+                rows[P] = v
+        groups, rows_of = {}, {}
+        for key, rows in acc.items():
+            P = sorted(p for p, v in rows.items() if np.any(v != 0.0))
+            width = len(next(iter(rows.values())))
+            rows_of[key] = np.array(P, dtype=np.intp)
+            groups[key] = np.array([rows[p] for p in P]).reshape(len(P), width)
+        acc = None
         quads = {}
         for bkey in groups:
             for kkey in groups:
@@ -579,71 +863,224 @@ class MixedEvaluator(object):
         # fragment A's transitions outside, B's inside (as XR_term.dimer_matrix): the large open densities of A are held
         # for all of B's transitions (_held), those of B are left to the cache
         self._held, self._held_at = {}, None
-        for (wA, wAk, wB, wBk), pairs in sorted(quads.items(), key=lambda q: repr(q[0])):
-            if self._held_at != (wA, wAk):
-                self._held, self._held_at = {}, (wA, wAk)
-            dN = (wAk[0] - wA[0], wBk[0] - wB[0])
-            # the bra and ket keys of the quad (pairs: all of their combinations, the bra key outer)
-            Lb, Lk = list(dict.fromkeys(b for b, _ in pairs)), list(dict.fromkeys(k for _, k in pairs))
-            if len(pairs) != len(Lb) * len(Lk):
-                raise RuntimeError("MixedEvaluator: the pairs of a quad are not all combinations of its bra and ket keys")
-            Y = {}
-            for (kinds, mask), keys in by_kinds.items():
-                keys = [k for k in keys if structs[k]["dN"] == dN]
-                if not keys:
+        # XR_BRIDGE_MEMDEBUG=1: the peak RSS per tenth of the quads and what the caches hold (in GB)
+        mon = None
+        if os.environ.get("XR_BRIDGE_MEMDEBUG", "") == "1":
+            from bridge_assembly import _StageMonitor
+            mon, n_quads, step = _StageMonitor(), len(quads), max(1, len(quads) // 10)
+            sampler = _MemSampler()
+            groups_bytes = _deep_bytes(groups) + _deep_bytes(rows_of)
+            print(f"MIXED MEMDEBUG start: RSS {_rss() / 1e9:.2f} GB, {n} product states, {len(groups)} keys, groups "
+                  f"{groups_bytes / 1e9:.2f} GB", flush=True)
+        y_max = [0]
+        # (bridge_parallel: the loop over the quads in forked workers if XR_BRIDGE_WORKERS > 1; one unit of work is
+        #  a run of quads with the same transition of fragment A, so its held densities stay with one worker)
+        import bridge_parallel
+        def body():
+            owns = bridge_parallel.owns
+            mine = [True]
+            for iq, ((wA, wAk, wB, wBk), pairs) in enumerate(self._quad_order(quads)):
+                if mon is not None and iq and (iq % step == 0 or iq == n_quads - 1):
+                    mon.peak = max(mon.peak, mon.rss())
+                    held = sum(ByteLRU._size(v) for v in self._held.values())
+                    import heap as _heap
+                    mi = _heap.info()
+                    hp = "" if mi is None else (f"; heap in use {mi.uordblks / 1e9:.2f} / free {mi.fordblks / 1e9:.2f} / "
+                                                f"mmapped {mi.hblkhd / 1e9:.2f}")
+                    print(f"MIXED MEMDEBUG quads {iq}/{n_quads}: peak RSS {mon.peak / 1e9:.2f} GB, now {mon.rss() / 1e9:.2f}"
+                          f" GB; memo {self._memo.bytes / 1e9:.2f}, open densities {self._dens.bytes / 1e9:.2f}, held "
+                          f"{held / 1e9:.2f}, F {self._fcache.bytes / 1e9:.2f}, W {self._wcache.bytes / 1e9:.2f}, bridge "
+                          f"factors {self._bra_ops.bytes / 1e9:.2f}, out {sum(o.nbytes for o in out) / 1e9:.2f}, groups "
+                          f"{groups_bytes / 1e9:.2f}, Y (largest since the last line) {y_max[0] / 1e9:.2f}, coefficient "
+                          f"blocks {_deep_bytes(self._coef) / 1e9:.2f}, vtb {_deep_bytes(self._vtb_cache) / 1e9:.2f}, "
+                          f"tb {_deep_bytes(self._tb_blocks) / 1e9:.2f}{hp}", flush=True)
+                    mon.peak = mon.rss()
+                    y_max[0] = 0
+                if self._held_at != (wA, wAk):
+                    self._held, self._held_at = {}, (wA, wAk)
+                    mine[0] = owns("mixed", (wA, wAk))
+                    if mine[0] and bridge_parallel._unit_log is not None:
+                        nq = sum(1 for q in quads if q[:2] == (wA, wAk))
+                        vb, vk = self.ops[0].vectors(wA), self.ops[0].vectors(wAk)
+                        bridge_parallel.unit_start("mixed", (wA, wAk), orders=sorted(self.orders), n_quads=nq,
+                                                   model=self._unit_cost(quads, (wA, wAk)),
+                                                   nA=len(vb) * len(vk), nAb=len(vb), nAk=len(vk),
+                                                   csfAb=len(vb[0]) if len(vb) else 0, csfAk=len(vk[0]) if len(vk) else 0,
+                                                   dN=wAk[0] - wA[0])
+                if not mine[0]:
                     continue
-                # C[(pair, m, path A, path B)][(structure, m)]
-                C, wid = {}, {}
-                for key in keys:
-                    st = structs[key]
-                    for (qA, qB), A in self._coefficient_block(key, st, Lb, Lk, (wA, wAk, wB, wBk)).items():
-                        ws = [wid.setdefault((key, m), len(wid)) for m in st["J"]]
-                        ib, ik = np.nonzero(A)
-                        for i, k, c in zip(ib.tolist(), ik.tolist(), A[ib, ik].tolist()):
-                            for m, w in zip(st["J"], ws):
-                                row = C.setdefault((i * len(Lk) + k, m, qA, qB), {})
-                                row[w] = row.get(w, 0.0) + c
-                if not C:
-                    continue
-                sizes = [len(self.ops[f].vectors(bs)) * len(self.ops[f].vectors(ks)) * self.n_w ** len(kinds[f]) * 8
-                         for f, (bs, ks) in enumerate(((wA, wAk), (wB, wBk)))]
-                f = int(sizes[1] > sizes[0])
-                if sizes[f] > self.open_bytes and any(r[0] == "H" for r in structs[keys[0]]["roles"][f]):
-                    self._contract_hummr(f, structs, C, wid, (wA, wAk, wB, wBk), Y, sizes[f])
-                    continue
-                DA = self._held_density(0, kinds[0], (wA, wAk))
-                DB = self._density(1, kinds[1], wB, wBk)
-                rows = [r for r in C if r[2] in DA and r[3] in DB]
-                if not rows:
-                    continue
-                if mask is not None:
-                    DA, DB = ({q: self._on_pairs(D, mask[f]) for q, D in Df.items()} for f, Df in ((0, DA), (1, DB)))
-                Wlist = [self._full_weights(k, structs[k], m) for k, m in wid]
-                if len(Wlist) * Wlist[0].nbytes <= self.chunk_bytes:
-                    Wlist = np.stack(Wlist)
-                by_paths = {}
-                for r in rows:
-                    by_paths.setdefault(r[2:], []).append(r)
-                for (qA, qB), rs in by_paths.items():
-                    self._contract(DA[qA], DB[qB], rs, C, Wlist, Y)
-            for (pi, m), Yp in Y.items():
-                bkey, kkey = pairs[pi]
-                nA, nAk = Yp.shape[0], Yp.shape[1]
-                nB, nBk = Yp.shape[2], Yp.shape[3]
-                Yp = Yp.transpose(0, 2, 1, 3).reshape(nA * nB, nAk * nBk)
-                out[m] += groups[bkey] @ Yp @ groups[kkey].T
+                dN = (wAk[0] - wA[0], wBk[0] - wB[0])
+                # the bra and ket keys of the quad (pairs: all of their combinations, the bra key outer)
+                Lb, Lk = list(dict.fromkeys(b for b, _ in pairs)), list(dict.fromkeys(k for _, k in pairs))
+                if len(pairs) != len(Lb) * len(Lk):
+                    raise RuntimeError("MixedEvaluator: the pairs of a quad are not all combinations of its bra and ket keys")
+                Y = {}
+                qkey = self._quad_key(Lb, Lk, (wA, wAk, wB, wBk))
+                for (kinds, mask), keys in by_kinds.items():
+                    keys = [k for k in keys if structs[k]["dN"] == dN]
+                    if not keys:
+                        continue
+                    # C[(pair, m, path A, path B)][(structure, m)]
+                    C, wid = {}, {}
+                    for key in keys:
+                        st = structs[key]
+                        with _section("coefficient blocks"):
+                            cblock = self._coefficient_block(key, st, Lb, Lk, (wA, wAk, wB, wBk), qkey)
+                        for (qA, qB), A in cblock.items():
+                            ws = [wid.setdefault((key, m), len(wid)) for m in st["J"]]
+                            ib, ik = np.nonzero(A)
+                            for i, k, c in zip(ib.tolist(), ik.tolist(), A[ib, ik].tolist()):
+                                for m, w in zip(st["J"], ws):
+                                    row = C.setdefault((i * len(Lk) + k, m, qA, qB), {})
+                                    row[w] = row.get(w, 0.0) + c
+                    if not C:
+                        continue
+                    sizes = [len(self.ops[f].vectors(bs)) * len(self.ops[f].vectors(ks)) * self.n_wf[f] ** len(kinds[f]) * 8
+                             for f, (bs, ks) in enumerate(((wA, wAk), (wB, wBk)))]
+                    f = int(sizes[1] > sizes[0])
+                    if sizes[f] > self.open_bytes and any(r[0] == "H" for r in structs[keys[0]]["roles"][f]):
+                        with _section("hummr route (_contract_hummr)"):
+                            self._contract_hummr(f, structs, C, wid, (wA, wAk, wB, wBk), Y, sizes[f])
+                        continue
+                    with _section("open densities (numpy route)"):
+                        DA = self._held_density(0, kinds[0], (wA, wAk))
+                        DB = self._density(1, kinds[1], wB, wBk)
+                    rows = [r for r in C if r[2] in DA and r[3] in DB]
+                    if not rows:
+                        continue
+                    if mask is not None:
+                        DA, DB = ({q: self._on_pairs(D, mask[f]) for q, D in Df.items()} for f, Df in ((0, DA), (1, DB)))
+                    with _section("weights W (numpy route)"):
+                        Wlist = [self._full_weights(k, structs[k], m) for k, m in wid]
+                    if len(Wlist) * Wlist[0].nbytes <= self.chunk_bytes:
+                        Wlist = np.stack(Wlist)
+                    by_paths = {}
+                    for r in rows:
+                        by_paths.setdefault(r[2:], []).append(r)
+                    for (qA, qB), rs in by_paths.items():
+                        with _section("numpy route (_contract)"):
+                            self._contract(DA[qA], DB[qB], rs, C, Wlist, Y)
+                if mon is not None:
+                    y_max[0] = max(y_max[0], _deep_bytes(Y))
+                with _section("projection onto the products"):
+                    self._project(Y, Lb, Lk, groups, rows_of, out)
+            bridge_parallel.unit_stop()
+            if bridge_parallel.in_region() and bridge_parallel.worker_index() > 0:
+                mixed_stats_report(f"worker {bridge_parallel.worker_index()}")
+            return out
+        out = bridge_parallel.run(body, f"bridge mixed terms, orders {sorted(self.orders)}", self._scale_budgets)
+        if mon is not None:
+            mon.close()
+            sampler.close()
+            print("MIXED MEMDEBUG RSS rise within the parts (largest above the entry of the part; largest RSS within, GB):")
+            for name, (rise, top) in sorted(_mem_sections.items(), key=lambda kv: -kv[1][0]):
+                print(f"   {name:44s} {rise / 1e9:8.2f} {top / 1e9:8.2f}", flush=True)
+            print("MIXED MEMDEBUG hummr density_sector per type (n_c, n_a): calls, largest bra x ket, largest result GB")
+            for (nc_, na_), (nbk, nbytes, calls) in sorted(_mem_sizes.items()):
+                print(f"   ({nc_}, {na_}) {calls:6d} {nbk:8d} {nbytes / 1e9:8.3f}", flush=True)
+        print(f"MIXED MEMO orders {sorted(self.orders)}: hummr contractions {self._memo.summary()}; open densities "
+              f"{self._dens.summary()}", flush=True)
+        mixed_stats_report(f"orders {sorted(self.orders)}, {len(quads)} quads")
         return out
+    def _unit_cost(self, quads, a):
+        """(bridge_parallel) the predicted cost of the run of quads of the transition a of fragment A: per quad the
+        states of both transitions times the geometric means of the CSF dimensions of A and of B (summed)"""
+        def size(f, sec):
+            v = self.ops[f].vectors(sec)
+            return len(v), (len(v[0]) if len(v) else 0)
+        (nAb, cAb), (nAk, cAk) = size(0, a[0]), size(0, a[1])
+        cost = 0.0
+        for q in quads:
+            if q[:2] != a:
+                continue
+            (nBb, cBb), (nBk, cBk) = size(1, q[2]), size(1, q[3])
+            cost += nAb * nAk * nBb * nBk * (np.sqrt(cAb * cAk) + np.sqrt(cBb * cBk))
+        return cost
+    def _quad_order(self, quads):
+        """the quads in the order of the loop: sorted (serial), or with several workers grouped by the transition of
+        A, the groups in the order of their predicted cost (largest first, so the dynamic claims end balanced)"""
+        import bridge_parallel
+        items = sorted(quads.items(), key=lambda q: repr(q[0]))
+        if bridge_parallel.workers() <= 1:
+            return items
+        groups, cost, sizes = {}, {}, {}
+        def size(f, sec):
+            if (f, sec) not in sizes:
+                v = self.ops[f].vectors(sec)
+                sizes[f, sec] = (len(v), len(v[0]) if len(v) else 0)
+            return sizes[f, sec]
+        for q in items:
+            (wA, wAk, wB, wBk) = q[0]
+            groups.setdefault((wA, wAk), []).append(q)
+            (nAb, cAb), (nAk, cAk), (nBb, cBb), (nBk, cBk) = size(0, wA), size(0, wAk), size(1, wB), size(1, wBk)
+            cost[wA, wAk] = cost.get((wA, wAk), 0.0) + nAb * nAk * nBb * nBk * (np.sqrt(cAb * cAk) + np.sqrt(cBb * cBk))
+        order = sorted(groups, key=lambda a: (-cost[a], repr(a)))
+        return [q for a in order for q in groups[a]]
+    def _scale_budgets(self, factor):
+        """(bridge_parallel) the caches and chunk sizes of this evaluator times factor; returns the restore function"""
+        caches = (self._memo, self._dens, self._fcache, self._wcache, self._bra_ops)
+        old = [c.max_bytes for c in caches], self.chunk_bytes, self.group_bytes, self.held_bytes
+        for c in caches:
+            c.max_bytes *= factor
+        self.chunk_bytes *= factor
+        self.group_bytes *= factor
+        # (the open densities of the current transition of A are needed for every quad of its run, which one worker
+        #  evaluates: they are held up to the unscaled budget of the open densities (as in the serial run, where they
+        #  stay in _dens).  Scaled down, the largest no longer fit anywhere and were rebuilt for every quad: Fe2+/water
+        #  2.50 A K1, 2 workers, ccaaa of 14.4 GB, 1180 s for one transition.  It does not raise the peak: the density
+        #  is live during every quad of the run anyway, and its rebuild has a transient of the same size)
+        self.held_bytes = max(self.held_bytes, old[0][1])
+        def restore():
+            for c, mb in zip(caches, old[0]):
+                c.max_bytes = mb
+            self.chunk_bytes, self.group_bytes, self.held_bytes = old[1], old[2], old[3]
+        return restore
+    def _project(self, Y, Lb, Lk, groups, rows_of, out):
+        """out[m] += sum_(b, k) G_b Y[(b, k), m] G_k^T for the pairs of one quad (pair index b * len(Lk) + k), one
+        order at a time: the kets of all pairs side by side (G_K over the product states reached by any ket key),
+        one product per bra key with its own rows only (groups compact, rows_of), accumulated over the product
+        states reached by any bra key"""
+        by_m = {}
+        for (pi, m), Yp in Y.items():
+            by_m.setdefault(m, {})[pi] = Yp
+        rows_B = np.unique(np.concatenate([rows_of[b] for b in Lb]))
+        rows_K = np.unique(np.concatenate([rows_of[k] for k in Lk]))
+        if not len(rows_B) or not len(rows_K):
+            return
+        for m, Ym in by_m.items():
+            Yp0 = next(iter(Ym.values()))
+            nA, nAk, nB, nBk = Yp0.shape
+            dK = nAk * nBk
+            ks = sorted({pi % len(Lk) for pi in Ym})
+            GK = np.zeros((len(rows_K), len(ks) * dK))                     # (rows_K, len(ks) dK)
+            for j, k in enumerate(ks):
+                GK[np.searchsorted(rows_K, rows_of[Lk[k]]), j * dK:(j + 1) * dK] = groups[Lk[k]]
+            R = np.zeros((len(rows_B), len(rows_K)))
+            for b in sorted({pi // len(Lk) for pi in Ym}):
+                if not len(rows_of[Lb[b]]):
+                    continue
+                Yrow = np.zeros((nA * nB, len(ks) * dK))
+                Yrow5 = Yrow.reshape(nA, nB, len(ks), nAk, nBk)     # (a view: each block written once, transposed)
+                for j, k in enumerate(ks):
+                    Yp = Ym.get(b * len(Lk) + k)
+                    if Yp is not None:
+                        Yrow5[:, :, j] = Yp.transpose(0, 2, 1, 3)
+                R[np.searchsorted(rows_B, rows_of[Lb[b]])] += groups[Lb[b]] @ (Yrow @ GK.T)
+            out[m][np.ix_(rows_B, rows_K)] += R
     def _contract(self, DA, DB, rows, C, Wlist, Y):
         """Y[(pair, m)] (a, A, b, B) += sum_x DA[a, A, xA] DB[b, B, xB] W_eff[row](xA, xB) for the rows of one path pair"""
         nA, nAk = DA.shape[:2]; nB, nBk = DB.shape[:2]
         XA, XB = int(np.prod(DA.shape[2:])), int(np.prod(DB.shape[2:]))
-        DA, DB = DA.reshape(nA * nAk, XA), DB.reshape(nB * nBk, XB)
+        DA, DB = np.ascontiguousarray(DA.reshape(nA * nAk, XA)), np.ascontiguousarray(DB.reshape(nB * nBk, XB))
+        DAT, DBT = DA.T, DB.T           # (F-ordered views, the operands of dgemm below)
         u, v = nA * nAk, nB * nBk
         # (rows per chunk: the effective tensors and the intermediates of the chunk within chunk_bytes)
         step = max(1, int(self.chunk_bytes // (8 * (XA * XB + max(XA * v, XB * u) + u * v))))
         for c0 in range(0, len(rows), step):
             rs = rows[c0:c0 + step]
             R = len(rs)
+            sec = _section("  numpy route: W_eff = C W")
+            sec.__enter__()
             if isinstance(Wlist, np.ndarray):
                 Cm = np.zeros((R, len(Wlist)))
                 for i, r in enumerate(rs):
@@ -657,19 +1094,76 @@ class MixedEvaluator(object):
                     for w, c in C[r].items():
                         Weff[i] += c * Wlist[w]
             Weff = Weff.reshape(R, XA, XB)
+            sec.__exit__()
+            if MIXED_STATS:
+                _count("numpy route: chunks, rows, W_eff GFLOP, T GFLOP, E GFLOP, u, v, XA, XB (sums)", 1, R,
+                       2e-9 * R * (len(Wlist) if isinstance(Wlist, np.ndarray) else 1) * XA * XB,
+                       2e-9 * R * min(XA * XB * v, XA * XB * u), 2e-9 * R * min(XA * u * v, XB * u * v), u, v, XA, XB)
+            sec = _section("  numpy route: T = W_eff D")
+            sec.__enter__()
+            if _MIXED_KEYS:
+                import time as _t
+                _ch = [_t.perf_counter()]
             if XA * XB * v + XA * u * v <= XA * XB * u + XB * u * v:
                 T = (Weff.reshape(R * XA, XB) @ DB.T).reshape(R, XA, v)          # (R, xA, bB)
-                E = np.einsum("ux,rxv->ruv", DA, T, optimize=True)
+                by_A = True
             else:
                 T = (Weff.transpose(0, 2, 1).reshape(R * XB, XA) @ DA.T).reshape(R, XB, u)
-                E = np.einsum("vy,ryu->ruv", DB, T, optimize=True)
+                by_A = False
+            sec.__exit__()
+            sec = _section("  numpy route: Y += D T")
+            sec.__enter__()
+            if _MIXED_KEYS:
+                _ch.append(_t.perf_counter())
+            # E_r = DA T_r (by_A: einsum("ux,rxv->ruv")) or T_r^T DB^T (einsum("vy,ryu->ruv")), each accumulated into
+            # Y by the matrix product itself (dgemm with beta = 1, in the transposed, Fortran-ordered view of the
+            # C-ordered Y entry): no E of the chunk, no second pass to add it (Fe2+/water 2.50 A K1: 1.15e6
+            # additions, 1164 s)
+            if R > 1 and 2 * XA * u * v * (1 if by_A else XB / XA) < BATCH_E_FLOPS:
+                # (small rows: E of all rows of the chunk as one matrix product, then one addition per row; the
+                #  per-row dgemm of these is dominated by its call and thread overhead with several workers, reduced
+                #  Cu2+/water 2.00 A K1 4 x 8: median 0.23 ms for 0.1 MFLOP)
+                if by_A:
+                    Eall = (DA @ T.transpose(1, 0, 2).reshape(XA, R * v)).reshape(u, R, v)
+                    Erow = lambda i: Eall[:, i, :]
+                else:
+                    Eall = (T.transpose(0, 2, 1).reshape(R * u, XB) @ DBT).reshape(R, u, v)
+                    Erow = lambda i: Eall[i]
+                for i, r in enumerate(rs):
+                    key = r[:2]
+                    y = Y.get(key)
+                    if y is not None and y.shape == (nA, nAk, nB, nBk) and y.flags.c_contiguous:
+                        y.reshape(u, v)[...] += Erow(i)
+                    else:
+                        e = np.ascontiguousarray(Erow(i)).reshape(nA, nAk, nB, nBk)
+                        Y[key] = y + e if y is not None else e
+                rs = ()
             for i, r in enumerate(rs):
                 key = r[:2]
-                e = E[i].reshape(nA, nAk, nB, nBk)
-                if key in Y and Y[key].shape == e.shape:
-                    fast_np.iadd(Y[key], e)          # (in place: the entries own their memory)
+                Tr = T[i]
+                y = Y.get(key)
+                if y is not None and y.shape == (nA, nAk, nB, nBk) and y.flags.c_contiguous and y.dtype == np.float64 \
+                        and Tr.dtype == np.float64:
+                    c = y.reshape(u, v).T                                           # (v, u), F-ordered view of y
+                    if by_A:
+                        out = _dgemm(1.0, Tr.T, DAT, 1.0, c, overwrite_c=True)       # (v, x) (x, u)
+                    else:
+                        out = _dgemm(1.0, DBT, Tr.T, 1.0, c, trans_a=True, trans_b=True, overwrite_c=True)
+                    if not np.shares_memory(out, y):
+                        y += out.T.reshape(y.shape)
+                    continue
+                e = (DA @ Tr if by_A else Tr.T @ DB.T).reshape(nA, nAk, nB, nBk)  # (a fresh C-ordered array)
+                if y is not None and y.shape == e.shape:
+                    fast_np.iadd(y, e)               # (in place: the entries own their memory)
                 else:
-                    Y[key] = Y[key] + e if key in Y else e.copy()
+                    Y[key] = y + e if y is not None else e
+            sec.__exit__()
+            if _MIXED_KEYS:
+                import json, bridge_parallel
+                with open(_MIXED_KEYS, "a") as fh:
+                    fh.write(json.dumps({"w": bridge_parallel.worker_index(), "kind": "chunk", "R": R, "u": u, "v": v,
+                                         "XA": XA, "XB": XB, "nW": len(Wlist), "by_A": by_A,
+                                         "dt_T": _ch[1] - _ch[0], "dt_E": _t.perf_counter() - _ch[1]}) + "\n")
     def _contract_hummr(self, f, structs, C, wid, quad, Y, path_bytes):
         """Y[(pair, m)] += sum_w C[row, w] E_w: E_w of the structure (and order) w with the H slots of fragment f
         contracted inside hummr (_contracted_density, cached) and the other fragment's layout density open"""
@@ -689,19 +1183,24 @@ class MixedEvaluator(object):
         dense = (f == 0 and kinds_f in self._held) or (f, kinds_f) + secs[f] in self._dens.data
         if not dense and path_bytes <= self.dense_bytes:
             n_paths = len({qf for _, qf, _ in terms})
-            fits = n_paths * path_bytes <= (4 * self.chunk_bytes if f == 0 else self._dens.max_bytes)
+            fits = n_paths * path_bytes <= (self.held_bytes if f == 0 else self._dens.max_bytes)
             dense = len({(w, qf) for w, qf, _ in terms}) >= (DENSE_MIN_STRUCTURES if fits else DENSE_MIN_REBUILT) * n_paths
         # (dense: the open density of f, fetched once for all structures of this call, all of the same leg kinds)
-        Df = self._held_density(f, kinds_f, secs[f]) if dense else None
+        with _section("  hummr route: open density of f"):
+            Df = self._held_density(f, kinds_f, secs[f]) if dense else None
         Dperm = {}          # (path, H slots of f) -> the open density with the H slots last, contiguous (bra ket S, H)
         Dg_pairs = {}       # (path, slots of g) -> the other fragment's density with its S slots on the coupling pairs
         # (sorted by the path and the H slots of f, so only one such copy is held at a time)
         H_of = lambda w: tuple(r[0] for r in structs[wlist[w][0]]["roles"][f])
+        groups, held = {}, [0]      # (Dg, specs, shape of F) -> the collected terms (group_bytes, _flush_group)
+        with _section("  hummr route: batches (SVD, hummr F_Q)"):
+            batched = self._batch_contracted(f, structs, wlist, terms, secs) if not dense and BATCH_ENABLED else {}
         for (w, qf, qg), rows in sorted(terms.items(), key=lambda t: (repr(t[0][1]), H_of(t[0][0]))):
             key, m = wlist[w]
             st = structs[key]
             kinds, roles = st["kinds"], st["roles"]
-            Dg = self._density(g, kinds[g], *secs[g]).get(qg)
+            with _section("  hummr route: open density of g"):
+                Dg = self._density(g, kinds[g], *secs[g]).get(qg)
             if Dg is None:
                 continue
             J = st["J"][m]
@@ -721,18 +1220,28 @@ class MixedEvaluator(object):
                         Dt = D.transpose(rest + list(H_axes))
                         if self.keep is not None:
                             # (the S slots, now right after bra and ket, on the coupling pairs only)
-                            for ax in range(len(rest) - 2):
-                                Dt = np.take(Dt, self.keep, axis=2 + ax)
+                            if self._keep_slice is not None:
+                                Dt = Dt[(slice(None),) * 2 + (self._keep_slice,) * (len(rest) - 2)]
+                            else:
+                                for ax in range(len(rest) - 2):
+                                    Dt = np.take(Dt, self.keep, axis=2 + ax)
                         Dperm[qf, H_axes] = fast_np.contiguous(Dt)
                     Dp = Dperm[qf, H_axes]
                     n_H = len(H_axes)
                     out_shape = Dp.shape[:Dp.ndim - n_H] + J.shape[n_H:]
                     X_H = int(np.prod(Dp.shape[Dp.ndim - n_H:]))
                     return (Dp.reshape(-1, X_H) @ J.reshape(X_H, -1)).reshape(out_shape)
-                F = self._fcache.get((f, key, m, qf, secs[f]), make)
+                with _section("  hummr route: F from the open density"):
+                    F = self._fcache.get((f, key, m, qf, secs[f]), make)
+            elif (w, qf) in batched:
+                with _section("  hummr route: F of a batch (F_Q R_w)"):
+                    F = batched[w, qf]()
             else:
-                F = self._fcache.get((f, key, m, qf, secs[f]), lambda: _contracted_density(
-                    self.ops[f], kinds[f], roles[f], J, qf, secs[f][0], secs[f][1], self.n_w, self.keep))
+                def single(J=J, kinds=kinds, roles=roles, qf=qf):
+                    ROUTE_CALLS["single"] += 1
+                    return self._contracted_memo(f, kinds[f], roles[f], J, qf, secs[f][0], secs[f][1], "single")
+                with _section("  hummr route: F single (cached)"):
+                    F = self._fcache.get((f, key, m, qf, secs[f]), single)
             if F is None:
                 continue
             sw = self.sw
@@ -749,19 +1258,159 @@ class MixedEvaluator(object):
             S_used = [S_letters[r[1]] for r in roles[f] if r[0] == "S"]
             # (the sigma factors folded into the smaller operand, then one tensordot with the threaded copies of
             #  fast_np, todo_bridge_performance.md R3/R4)
-            E = _scaled_pair_contract(spec_F, F, spec_g, Dg, S_used, sw, "aAbB")
+            if self.group_bytes:
+                # (collected: the terms of one contraction against the same Dg, _flush_group)
+                gkey = (id(Dg), spec_F, spec_g, tuple(S_used), F.shape)
+                grp = groups.get(gkey)
+                if grp is None:
+                    grp = groups[gkey] = {"Dg": Dg, "sw": sw, "spec": (spec_F, spec_g, S_used), "F": [], "rows": [],
+                                          "rk": set(), "bytes": 0,
+                                          "e_bytes": 8 * F.shape[0] * F.shape[1] * Dg.shape[0] * Dg.shape[1]}
+                new_rk = {rk for rk, _ in rows} - grp["rk"]
+                grp["F"].append(F); grp["rows"].append(rows); grp["rk"] |= new_rk
+                # (the F, and the E of the terms and of the rows: an upper limit of what the flush holds)
+                added = F.nbytes + grp["e_bytes"] * (1 + len(new_rk))
+                grp["bytes"] += added; held[0] += added
+                if grp["bytes"] >= self.group_bytes:
+                    held[0] -= grp["bytes"]
+                    self._flush_group(groups.pop(gkey), Y)
+                elif held[0] >= 2 * self.group_bytes:
+                    for gk in list(groups):
+                        self._flush_group(groups.pop(gk), Y)
+                    held[0] = 0
+                continue
+            with _section("  hummr route: F x open density of g"):
+                E = _scaled_pair_contract(spec_F, F, spec_g, Dg, S_used, sw, "aAbB")
+            if MIXED_STATS:
+                _count("term-by-term: terms, rows, E GB", 1, len(rows), E.nbytes * len(rows) / 1e9)
+            t_acc = _section("  hummr route: accumulation into Y")
+            t_acc.__enter__()
             for rk, c in rows:
                 if rk in Y and Y[rk].shape == E.shape:
                     fast_np.iadd(Y[rk], E, c)        # (in place: the entries own their memory)
                 else:
                     Y[rk] = Y[rk] + c * E if rk in Y else c * E
+            t_acc.__exit__()
+        for gk in list(groups):
+            self._flush_group(groups.pop(gk), Y)
+    def _flush_group(self, grp, Y):
+        """Y[rk] += sum_t C[rk, t] contract(F_t, Dg) for the collected terms t of one contraction (the same specs,
+        the same Dg): with fewer rows than terms the F are combined first (G_r = sum_t C[r, t] F_t, one contraction
+        per row), otherwise the stacked F are contracted at once and combined after (E_r = sum_t C[r, t] E_t), each
+        as one matrix product; then one addition per row instead of one per (term, row)"""
+        Fs, rows_t = grp["F"], grp["rows"]
+        spec_F, spec_g, S_used = grp["spec"]
+        T = len(Fs)
+        rk_index = {}
+        for rows in rows_t:
+            for rk, _ in rows:
+                rk_index.setdefault(rk, len(rk_index))
+        R = len(rk_index)
+        with _section("  hummr route: grouped: stack and combine F"):
+            Cm = np.zeros((R, T))
+            for t, rows in enumerate(rows_t):
+                for rk, c in rows:
+                    Cm[rk_index[rk], t] += c
+            shape = Fs[0].shape
+            # (one preallocated stack filled by threaded copies: np.stack copies on one thread, 73 s of Fe2+/water
+            #  2.50 A K1)
+            Fst = np.empty((T,) + shape, dtype=np.result_type(*Fs))
+            for t, F in enumerate(Fs):
+                fast_np.copy_into(Fst[t], F)
+            Fst = Fst.reshape(T, -1)
+            if R < T:
+                X, mix = (Cm @ Fst).reshape((R,) + shape), None
+            else:
+                X, mix = Fst.reshape((T,) + shape), Cm
+            Fst = None
+        z = next(l for l in "zyxwvutsrqponmlj" if l not in spec_F + spec_g)
+        with _section("  hummr route: grouped: contraction with g"):
+            E = _scaled_pair_contract(z + spec_F, X, spec_g, grp["Dg"], S_used, grp["sw"], z + "aAbB")
+            X = None
+            if mix is not None:
+                E = (mix @ E.reshape(T, -1)).reshape((R,) + E.shape[1:])
+        if MIXED_STATS:
+            _count("grouped: groups, terms, rows (term-by-term), rows (grouped)", 1, T, sum(len(r) for r in rows_t), R)
+            _count("grouped: E GB term-by-term, grouped", grp["e_bytes"] * sum(len(r) for r in rows_t) / 1e9,
+                   grp["e_bytes"] * R / 1e9)
+        with _section("  hummr route: grouped: accumulation into Y"):
+            for rk, i in rk_index.items():
+                e = E[i]
+                if rk in Y and Y[rk].shape == e.shape:
+                    fast_np.iadd(Y[rk], e)           # (in place: the entries own their memory)
+                else:
+                    Y[rk] = Y[rk] + e if rk in Y else np.array(e)
+    def _batch_contracted(self, f, structs, wlist, terms, secs):
+        """{(w, path f): () -> F_w} for the structures of this call batched by their slot pattern on f and path
+        (BATCH_MIN_STRUCTURES): one _contracted_density call per pattern with the column-compressed stack of their J"""
+        groups = {}
+        for (w, qf, _) in terms:
+            key, m = wlist[w]
+            if (f, key, m, qf, secs[f]) in self._fcache.data:
+                continue
+            pattern = tuple(r[0] for r in structs[key]["roles"][f])
+            groups.setdefault((pattern, qf), {})[w] = None
+        out = {}
+        for (pattern, qf), ws in groups.items():
+            ws = list(ws)
+            if len(ws) < BATCH_MIN_STRUCTURES:
+                continue
+            st0 = structs[wlist[ws[0]][0]]
+            kinds, roles = st0["kinds"][f], st0["roles"][f]
+            n_H, n_S = pattern.count("H"), pattern.count("S")
+            n_s = self.n_wf[f] if self.keep is None else len(self.keep)
+            lead = len(self.ops[f].vectors(secs[f][0])) * len(self.ops[f].vectors(secs[f][1])) * n_s ** n_S
+            Js, shapes = [], []
+            for w in ws:
+                key, m = wlist[w]
+                J = structs[key]["J"][m]
+                if f == 1:
+                    n_HA = sum(1 for r in structs[key]["roles"][0] if r[0] == "H")
+                    J = J.transpose(list(range(n_HA, J.ndim)) + list(range(n_HA)))
+                shapes.append(J.shape[n_H:])
+                Js.append(J.reshape(self.n_wf[f] ** n_H, -1))
+            Jall = np.hstack(Js)
+            with _section("batch SVD of the J stacks"):
+                U, sv, Vt = np.linalg.svd(Jall, full_matrices=False)
+            r = int(np.sum(sv > BATCH_RANK_RTOL * sv[0])) if sv.size and sv[0] > 0 else 0
+            if r == 0 or 8 * lead * r > BATCH_MAX_CHUNKS * self.chunk_bytes:
+                continue
+            FQ = self._contracted_memo(f, kinds, roles, U[:, :r].reshape((self.n_wf[f],) * n_H + (r,)), qf,
+                                       secs[f][0], secs[f][1], "batched")
+            ROUTE_CALLS["batched"] += 1
+            ROUTE_CALLS["batched_structures"] += len(ws)
+            R = sv[:r, None] * Vt[:r]
+            if FQ is None:
+                for w in ws:
+                    out[w, qf] = lambda: None
+                continue
+            head = FQ.shape[:-1]
+            FQ2 = FQ.reshape(-1, r)
+            c0 = 0
+            for w, shape, Jw in zip(ws, shapes, Js):
+                n = Jw.shape[1]
+                out[w, qf] = (lambda Rw=np.ascontiguousarray(R[:, c0:c0 + n]), shape=tuple(shape), FQ2=FQ2, head=head:
+                              (FQ2 @ Rw).reshape(head + shape))
+                c0 += n
+        return out
+    def _contracted_memo(self, f, kinds, roles, J, qf, bsec, ksec, route):
+        """_contracted_density through the memo (key: the contents; the stored result read-only)"""
+        def make():
+            F = _contracted_density(self.ops[f], kinds, roles, J, qf, bsec, ksec, self.n_wf[f], self.keep, route=route)
+            if F is not None:
+                F.flags.writeable = False
+            return F
+        if not self._memo.max_bytes:
+            return make()
+        key = (f, kinds, repr(roles), repr(qf), bsec, ksec, _digest(J))
+        return self._memo.get(key, make)
     def _held_density(self, f, kinds, sec):
-        """the open density of fragment f, held for the current transition of A (f = 0, within memory_budget / 8 in
+        """the open density of fragment f, held for the current transition of A (f = 0, within held_bytes in
         total), otherwise from the cache"""
         if f == 0:
             if kinds not in self._held:
                 D = self._density(f, kinds, *sec)
-                if sum(ByteLRU._size(v) for v in self._held.values()) + ByteLRU._size(D) <= 4 * self.chunk_bytes:
+                if sum(ByteLRU._size(v) for v in self._held.values()) + ByteLRU._size(D) <= self.held_bytes:
                     self._held[kinds] = D
                 return D
             return self._held[kinds]

@@ -29,13 +29,14 @@
 # (S2^[4] 4.0 s -> 1.9 s, 22 s / 1.6 s with 0.1), the uncompressed one takes 34 - 43 s; the remaining time is mostly
 # the pre-contractions with V (not compressed) and hummr's kernel.
 
+import collections
 import numpy
 from qode.util.dynamic_array import dynamic_array, wrap, cached
 from qode.math.tensornet     import raw, tl_tensor
 from qode.util               import timer
 import precontract as precontract_module
 from precontract import precontract, cached_if_small
-from get_ints import tensorly_wrapper
+from get_ints import tensor_wrapper
 
 # the K axis is expanded lazily, i.e. the pre-contraction is returned as the product of the factorized intermediate and
 # the other factor, which the contractions of the diagrams order by the tensornet heuristic (False: expanded directly)
@@ -52,7 +53,7 @@ def _factor_integrals(S, S_factors, side):
             return raw(S[a, b])
         L, R = S_factors[a, b]
         return L if side == "first" else numpy.ascontiguousarray(R.T)
-    return wrap(dynamic_array(rule, S.ranges), [cached, tensorly_wrapper(timer())])
+    return wrap(dynamic_array(rule, S.ranges), [cached, tensor_wrapper(timer())])
 
 class _expanded(object):
     """the pre-contractions of one label and fragment pair with the factor of the contracted side, the free K axis
@@ -128,7 +129,10 @@ class pair_precontract(object):
 # for S).  Blocks with all indices on the density's fragment are contracted as before, and so are the blocks whose
 # kept rank exceeds V_FACTOR_MAX_FRACTION of the full one (no saving, e.g. Be2 cc-pVTZ at 3 A with v_thresh = 1e-4:
 # rank 30 of 30 for the blocks with one index on the other fragment).
-V_FACTOR_MAX_FRACTION = 0.5
+# (XR_V_FACTOR_MAX_FRACTION overrides it, e.g. inf: every inter-fragment block factorized, for numerical experiments;
+#  the 0.5 was chosen from Be2 only)
+import os as _os
+V_FACTOR_MAX_FRACTION = float(_os.environ.get("XR_V_FACTOR_MAX_FRACTION", "0.5"))
 
 import diagrammatic_expansion
 from qode.math.tensornet       import evaluate
@@ -181,6 +185,7 @@ class V_factorized_precontract(object):
         self.owner = object()
         self.factors, self.storage, self.folds = {}, {}, {}
         self.ranks = {}    # (blocks, own axes) -> kept / full rank (information)
+        self.usage = collections.Counter()    # (route, own axes, V axes) -> calls of _operands (information)
     def __getitem__(self, label):
         if label not in self.storage:
             if label.split("_")[1][0] == "V":
@@ -228,11 +233,14 @@ class V_factorized_precontract(object):
         factors for an inter-fragment block (v_thresh), otherwise the complete block"""
         rho_type, rho_indices, int_indices, blocks, m, own_axes, free_idx = self._setup(label, frags)
         if self.v_thresh is None or len(own_axes) == len(blocks):
+            self.usage[("local" if len(own_axes) == len(blocks) else "no thresh", len(own_axes), len(blocks))] += 1
             return (numpy.asarray(raw(self.V[blocks])), list(int_indices)), None
         A, B = self._factors(blocks, own_axes)
         kept, full = self.ranks[(blocks, own_axes)]
         if kept > V_FACTOR_MAX_FRACTION * full:
+            self.usage[("full rank fallback", len(own_axes), len(blocks))] += 1
             return (numpy.asarray(raw(self.V[blocks])), list(int_indices)), None
+        self.usage[("factorized", len(own_axes), len(blocks))] += 1
         # the rank axis: the label after the free density slots (the free labels of the other fragment's V axes are
         # not on the own operand; with them skipped the density contraction would have a gap in its free labels)
         rank = 2 + sum(1 for l in rho_indices if isinstance(l, int))
@@ -354,6 +362,27 @@ def _parse_label(label, frags):
             blocks.append(frags[0])
     return rho_type, rho_indices, int_label[0], int_indices, tuple(blocks)
 
+# rows of a pair factor below this fraction of its largest row norm count as zero (_factor_support)
+SUPPORT_THRESH = 1e-12
+# XR_PAIR_RESTRICT=0: the fallback route over all orbitals of the folded slots (as before)
+import os
+PAIR_RESTRICT = os.environ.get("XR_PAIR_RESTRICT", "1") == "1"
+# the routes taken by all pair_slot_precontract objects of the process (printed at exit)
+ROUTE_CALLS = {"transformed": 0, "fallback": 0, "fallback_restricted": 0}
+import atexit
+atexit.register(lambda: any(ROUTE_CALLS.values()) and print("pair-slot routes:", ROUTE_CALLS, flush=True))
+
+def _factor_support(F):
+    """the orbitals (rows) of F with a norm above SUPPORT_THRESH times the largest one, or None if these are all of
+    them or the dropped rows are not negligible (relative norm above 1e-13)"""
+    norms = numpy.linalg.norm(F, axis=1)
+    if not norms.size or norms.max() == 0:
+        return None
+    keep = norms > SUPPORT_THRESH * norms.max()
+    if keep.all() or numpy.linalg.norm(norms[~keep]) > 1e-13 * numpy.linalg.norm(norms):
+        return None
+    return [int(o) for o in numpy.flatnonzero(keep)]
+
 class pair_slot_precontract(object):
     """
     get(label, frags, slots, pair_s): dynamic_array over the channels of the pre-contraction label of the fragments
@@ -365,9 +394,10 @@ class pair_slot_precontract(object):
         self.densities, self.integrals, self.general, self.rho_S = densities, integrals, general, rho_S
         L, R = S_factors[0, 1]
         self.factor = {0: numpy.ascontiguousarray(L), 1: numpy.ascontiguousarray(R)}
+        self.support = {m: _factor_support(F) if PAIR_RESTRICT else None for m, F in self.factor.items()}
         self.owner, self.storage = object(), {}
         self.timings = timer()
-        self.calls = {"transformed": 0, "fallback": 0}
+        self.calls = {"transformed": 0, "fallback": 0, "fallback_restricted": 0}
     def get(self, label, frags, slots, pair_s):
         key = (label, frags, slots, pair_s)
         if key not in self.storage:
@@ -451,7 +481,7 @@ class pair_slot_precontract(object):
                                                            {l: (mats[l], renamed[l]) for l in mats}, operands)
                     if sign != 1:
                         result *= sign
-                    self.calls["transformed"] += 1
+                    self.calls["transformed"] += 1; ROUTE_CALLS["transformed"] += 1
                     return self._finish(result, res_axes, other)
             elif matrices is not None and not isinstance(rho, StreamedDensityType):
                 try:
@@ -464,13 +494,37 @@ class pair_slot_precontract(object):
                     expr = expr @ tl_tensor.init(op)(*op_labels)
                 for l, (F, new) in matrices.items():
                     expr = expr @ tl_tensor.init(F)(f"pair{l}", new)
-                self.calls["transformed"] += 1
+                self.calls["transformed"] += 1; ROUTE_CALLS["transformed"] += 1
                 return self._finish(numpy.asarray(raw(evaluate(expr))), res_axes, other)
             # fallback: the pre-contraction as before, then the factors (one slot of the fold types with few pairs:
             # folded into hummr's kernel, see V_factorized_precontract.folded)
-            self.calls["fallback"] += 1
             if kernel_fold is not None:
+                self.calls["fallback"] += 1
+                ROUTE_CALLS["fallback"] += 1
                 return kernel_fold[(chg_i, chg_j) + tuple(channel)]
+            support = self.support[m]
+            if (support is not None and folded and matrices is not None and int_type in ("T", "V")
+                    and isinstance(rho, StreamedDensityType) and rho.provider.n_core == 0):
+                # (the folded slots on the orbitals with nonzero rows of F_m only: in the pair-rotated basis of the
+                #  bridge most rows of F_m vanish, and hummr's kernel skips the other orbitals of these free slots;
+                #  speedup_plan_K2_profile.md issue 2)
+                positions, sign = dict(channel[5])[label]
+                canonical = [rho_indices[p] for p in positions]
+                result = rho.provider.contract(rho_type, (chg_i, chg_j), tuple(channel[:5]), canonical, operands,
+                                               slot_orbitals={x: support for x in folded})
+                if sign != 1:
+                    result = result * sign
+                result = numpy.asarray(result)
+                F_s = F_m[support]
+                for x in folded:
+                    axis = res_axes.index(x)
+                    result = numpy.moveaxis(numpy.tensordot(numpy.take(result, support, axis=axis), F_s,
+                                                            axes=([axis], [0])), -1, axis)
+                self.calls["fallback_restricted"] += 1
+                ROUTE_CALLS["fallback_restricted"] += 1
+                return self._finish(result, res_axes, other)
+            self.calls["fallback"] += 1
+            ROUTE_CALLS["fallback"] += 1
             base = fallback[(chg_i, chg_j) + tuple(channel)]
             if base is None:
                 return None

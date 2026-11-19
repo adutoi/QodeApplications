@@ -20,7 +20,7 @@ import json
 import numpy as np
 import struct
 from pathlib import Path
-from densities import _tens_wrap
+import XR_tensor
 from ..dens_util import build_reverse_density_spin_adapt, multiplicity_iterator
 
 
@@ -183,7 +183,7 @@ def load_densities_json(filename, spin_adapted=None):
                     if dens_name == "ccaa":
                         data[i, j] *= -2
 
-                channel_map[channel] = _tens_wrap(data)
+                channel_map[channel] = XR_tensor.init(data)
 
                 #
                 # Generate the reversed density immediately.

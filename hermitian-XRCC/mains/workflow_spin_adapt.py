@@ -27,7 +27,7 @@ import os
 os.environ.setdefault("MKL_THREADING_LAYER", "GNU")
 
 from get_ints import get_ints, projected_overlap
-from get_xr_result_spin_adapt import get_xr_states, get_leakage_metric_states, build_frag_densities, check_overlap, overlap_matrices, overlap_truncation, local_sectors, dimer_labels
+from get_xr_result_spin_adapt import memory_report, get_xr_states, get_leakage_metric_states, build_frag_densities, check_overlap, overlap_matrices, overlap_truncation, local_sectors, dimer_labels
 from state_solver_csf import optimize_states, count_states, unit_vector_pool, save_states, load_states
 import qode.math.tensornet as tensornet
 from qode.util import timer
@@ -52,7 +52,7 @@ HCI_EPSILON_HUMMR = 1e-5    # hummr's default EpsilonHCI (src/info_objects/ci_in
 
 
 def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_filter_thresh_solver=1e-7, target_state=0,
-           target_multiplicity=1, target_charge=0, n_init_states=3, max_states_per_sector=15, n_pool_roots=30, conv_thresh=1e-6, eval_reduced=False,
+           target_multiplicity=1, target_charge=0, n_init_states=3, max_states_per_sector=15, n_pool_roots=30, conv_thresh=1e-6, space_conv_thresh=1e-6, davidson_max_size=40, eval_reduced=False,
            hummr_input="/home/marco/hummr_tests/scratch/be_631g_fci.inp", basis="6-31G", pool="roots", n_csf_passes=1,
            use_gradients=False, grad_level="herm", grad_conv_thresh=1e-5, selected_cfgs=None, selected_engine="hci",
            hci_epsilon=None, selection_roots=3, field_strength=1e-3, selection_dir=None, streamed=False,
@@ -62,7 +62,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
            overlap_max_cycles=4, leakage_metric_order=None, leakage_pair_thresh=None, metric_pair_thresh=None,
            leakage_v_thresh={2: 1e-5}, leakage_pair_slots=2.5, pair_rotation=False, bridge_strong="auto", bridge_out=None,
            bridge_mode="factorized", bridge_pair_thresh=None, bridge_closure_thresh=1e-8,
-           bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=None, bridge_s_thresh=None, transform_chunks=False, target_weights=None, eval_states=None,
+           bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=1e-4, bridge_s_thresh=None, transform_chunks=False, target_weights=None, eval_states=None,
            fold_core=True, integrals="ri", aux_basis="hummr"):
     """
     fold_core:             the frozen core orbitals of both fragments are orthonormalized jointly and folded into the
@@ -261,6 +261,10 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                            weight dm_perturbation (see state_solver_csf.optimize_states); per sector, the states with
                            a weight above dens_filter_thresh_solver in the fragment's (perturbed) reduced density
                            matrix are kept, at most max_states_per_sector
+    davidson_max_size:     Davidson sweeps: the subspace size at which the Davidson restarts (memory: two vectors of the
+                           embedded problem per subspace vector, the largest part of the sweeps for large fragments)
+    space_conv_thresh:     Davidson sweeps: additionally the change of the state spaces (relative weight of the new states
+                           outside the previous ones) has to be below it, see state_solver_csf.optimize_states
     davidson_tol:          residual norm at which the Davidson iterations of a sweep step are converged
     davidson_preconditioner: diagonal preconditioner for the Davidson iterations (diagonal of the embedded Hamiltonian)
     dm_vectors:            "right" or "left_right": eigenvectors of the embedded problem the reduced density matrix of
@@ -354,7 +358,12 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         from hummr_dens.pybind_interface import frozen_core_from_input
         mo_scf = read_orbitals(orbital_file(hummr_input))
         n_core_in, n_act_in = frozen_core_from_input(hummr_input, mo_scf.shape[1])[:2]
-        ints_scf = projected_overlap(assemble([mo_scf, mo_scf], list(range(n_core_in))), timer(), backend="lible")
+        # (the active MOs passed as in the production integrals: get_ints Loewdin-orthonormalizes the projected active
+        #  orbitals among themselves, so the default "all non-core active" would give corresponding orbitals of a
+        #  different (jointly orthonormalized) active space and an S_AB that is not diagonal in them, inconsistent with
+        #  the mixed bridge terms (which assume diag(sigma)), see workflow_general.py)
+        ints_scf = projected_overlap(assemble([mo_scf, mo_scf], list(range(n_core_in)),
+                                              range(n_core_in, n_core_in + n_act_in)), timer(), backend="lible")
         S_val = valence_overlap(ints_scf, (0, 1), n_core_in, n_act_in)
         ints_scf = None
         early = (mo_scf, n_core_in, S_val) + tuple(corresponding_rotations(S_val))
@@ -520,6 +529,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         fragment._engine.set_density_cache_limit(int(apply_memory_budget(budget) / 2))
         precontract_module.set_large_cache_limit(limit)    # (apply_memory_budget sets it as well)
         gc.collect()
+        memory_report("release_xr_caches", [fragment], trim=True)
 
     def build_dens(frag, frag_states, xr_level=xr_order_solver, bra_states=None):
         # both fragments are the same molecule, so they share the hummr instance
@@ -543,7 +553,8 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                                  pool_order=pool_order, embedded=embedded, use_davidson=use_davidson, davidson_tol=davidson_tol,
                                  davidson_preconditioner=davidson_preconditioner,
                                  dm_perturbation=dm_perturbation, dm_vectors=dm_vectors, state_weights=state_weights,
-                                 target_weights=target_weights)
+                                 target_weights=target_weights, space_conv_thresh=space_conv_thresh,
+                                 davidson_max_size=davidson_max_size)
         return result, state_weights
 
     (energies, reduced_energies, states), weights = solve_states(states, dens_filter_thresh_solver, max_iter, additional_states)
@@ -699,7 +710,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             release_xr_caches(hummr_frag, budget)
             for assembly, run_ints, run_sigma, orders in assemblies:
                 M_act, G_act = active_integrals(run_ints, n_core_x, n_act)
-                mixed = MixedEvaluator(assembly, [WeakOperators(hummr_frag, weak_bases[frag], assembly.n_val) for frag in range(n_frag)],
+                mixed = MixedEvaluator(assembly, [WeakOperators(hummr_frag, weak_bases[frag], assembly.n_val[frag]) for frag in range(n_frag)],
                                        M_act, G_act, run_sigma, n_act, nmax_b, memory_budget=budget,
                                        orders=orders).compute(products)
                 mixed = np.array(mixed)
@@ -859,6 +870,12 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                 (_, _, st), w = solve_states(subset(st, keep), thresh, max_iter, [{}, {}])
             if st is not states:
                 spaces[ev] = (ev, st)
+    def hummr_fragments():
+        try:
+            return list(dens_builder.engine.fragments.values())
+        except AttributeError:
+            return []
+    memory_report("before the final evaluations", hummr_fragments(), trim=True)
     final_en = {}
     for label in dict.fromkeys(label for label, _ in spaces.values()):
         evs = [ev for ev in evaluations if spaces[ev][0] == label]
@@ -874,16 +891,22 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                           xr_orders=sorted(set(overlap_order(ev) for ev in evs)), order_ints=metric_ints, terms=terms)
         approx = dict(leakage_ints=leakage_ints, metric_ints=metric_ints, leakage_v_thresh=leakage_v_thresh, metric_terms=terms,
                       leakage_pair_slots=leakage_pair_slots)
+        # (several of XR[1], XR[2] and the leakage metric in this state space: evaluated in the leakage form with
+        #  their common terms computed once, get_leakage_metric_H cache)
+        leakage_cache = {} if sum(1 for ev in evs if ev in (1, 2, "metric")) >= 2 and os.environ.get("XR_LEAKAGE_CACHE", "1") == "1" \
+                        else None
         for ev in evs:
             if ev == "metric":
                 E, _ = get_leakage_metric_states(ints, dens, monomer_charges, target_multiplicity, target_state=eval_states,
-                                                 target_charge=target_charge, metric_order=leakage_metric_order, **approx)
+                                                 target_charge=target_charge, metric_order=leakage_metric_order,
+                                                 cache=leakage_cache, **approx)
             else:
                 E, _ = get_xr_states(ints, dens, ev, monomer_charges, target_multiplicity, target_state=eval_states,
-                                     target_charge=target_charge, **approx)
+                                     target_charge=target_charge, leakage_cache=leakage_cache, **approx)
             final_en[ev] = np.real(E) + E_nuc
             print(f"final {ev_name(ev)} energy: {final_en[ev]}")
-        dens = terms = approx = None
+            memory_report(f"after {ev_name(ev)}", hummr_fragments())
+        dens = terms = approx = leakage_cache = None
         if all(spaces[ev][1] is not sub_states for ev in evaluations if spaces[ev][0] != label):
             terms_of.pop(id(sub_states), None)    # (5 matrices of the dimer dimension squared, not needed any more)
     release_dens()

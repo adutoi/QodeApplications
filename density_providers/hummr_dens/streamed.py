@@ -27,7 +27,7 @@ densities as hummr returns them (lowering and self-adjoint types, stretched elem
     - the frozen core via the active part plus the core terms (frozen_core.embed), contracted instead of placed,
       which require the lower active densities,
     - the active densities of the large types are built by hummr for one bra x ket sector pair at a time (all
-      channels) and kept in an LRU cache up to memory_budget / 2 bytes (the other half for the density engines hummr keeps); the small types (a, aa, ca, caa) are kept.
+      channels) and kept in an LRU cache up to memory_budget / 4 bytes (half of the budget for the density engines hummr keeps, see EXPLICIT_FRACTION); the small types (a, aa, ca, caa) are kept.
 The active contractions of the large types are done by hummr directly (CIManager::contractGeneralDensitySector,
 only the nonzero blocks per intermediate CSF block, no density is formed) if there is a single tensor and no index
 repeats; otherwise (or with kernel=False) hummr builds the channels explicitly (stage 1). With a memory budget, the
@@ -36,18 +36,108 @@ contractions with outputs about as large as the density use the cached explicit 
 
 from __future__ import annotations
 
+import os
 import itertools
+import weakref
 from collections import OrderedDict
 
 import numpy as np
 import opt_einsum as oe
 
+# XR_KERNEL_STATS=1: every hummr kernel contraction (_kernel) keyed by (provider, type, sector pair, channel, labels,
+# tensor contents), with the context set by the caller (KERNEL_CONTEXT[0], e.g. the bridge's (S_w, term)): the time
+# of first computations and of recomputations of a key computed before, by where the first computation happened
+# (diagnostics of the reuse across terms, orders and weak spins; kernel_stats_report)
+KERNEL_STATS = {} if os.environ.get("XR_KERNEL_STATS", "") == "1" else None
+KERNEL_CONTEXT = [None]
+import atexit
+if KERNEL_STATS is not None:
+    atexit.register(lambda: kernel_stats_report("at exit"))
+_kernel_totals = {}
+
+def _kernel_stat(key, dt, memo=False):
+    ctx = KERNEL_CONTEXT[0]
+    first = KERNEL_STATS.get(key)
+    if memo:
+        kind = "memo hit"
+    elif first is None:
+        KERNEL_STATS[key] = ctx
+        kind = "first"
+    elif first == ctx:
+        kind = "repeat, same term"
+    elif ctx is not None and first is not None and first[0] == ctx[0]:
+        kind = "repeat, other term same S_w"
+    else:
+        kind = "repeat, other S_w / stage"
+    stage = None if ctx is None else ctx[2] if len(ctx) > 2 else None
+    v = _kernel_totals.setdefault((stage, kind), [0, 0.0])
+    v[0] += 1
+    v[1] += dt
+
+def kernel_stats_report(header=""):
+    if KERNEL_STATS is not None:
+        print(f"KERNEL STATS {header} (stage, kind): calls, s; distinct keys {len(KERNEL_STATS)}")
+        for k, (n, t) in sorted(_kernel_totals.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+            print(f"   {k}: {n} calls, {t:.1f} s")
+    if header != "at exit" and (KERNEL_MEMO_STATS["hits"] or KERNEL_MEMO_STATS["stored"]):
+        print(f"KERNEL MEMO {header}: {kernel_memo_summary()}", flush=True)
+
+
+# The kernel memo: the results of hummr's kernel contractions (_kernel) of all providers, keyed by the provider, the
+# density type, sector pair, channel, slot pattern and the contents of the tensor (a digest of its bytes), least
+# recently used dropped above KERNEL_MEMO_BYTES (all providers together; set_kernel_memo_limit, XR_KERNEL_MEMO_GB).
+# The bra and ket states of a provider are fixed, so a key determines the result.  The repeats it serves: the bridge
+# evaluates its weak dimer terms once per weak spin S_w with new pre-contraction caches but the same weak densities
+# and integrals (Cu2+ K1 2.50 A: 4414 of 5743 kernel calls, 1964 of 2563 s were repeats of a contraction of an
+# earlier S_w).  The memo keeps read-only copies, the callers get arrays of their own.  Off by default (0); the
+# workflows switch it on for the bridge's weak terms (workflow_general.run_xr, bridge_kernel_memo_gb / kernel_memo_gb),
+# XR_KERNEL_MEMO_GB sets it for any run.
+KERNEL_MEMO_BYTES = float(os.environ.get("XR_KERNEL_MEMO_GB", "0")) * 1e9
+_kernel_memo = OrderedDict()     # (id(provider), key) -> result
+_kernel_memo_bytes = [0]
+KERNEL_MEMO_STATS = {"hits": 0, "stored": 0, "dropped": 0, "too large": 0, "saved s": 0.0}
+atexit.register(lambda: (KERNEL_MEMO_STATS["hits"] or KERNEL_MEMO_STATS["stored"]) and
+                print(f"KERNEL MEMO at exit: {kernel_memo_summary()}"))
+
+def set_kernel_memo_limit(n_bytes):
+    """the byte limit of the kernel memo (0 or None: off, the memo is emptied)"""
+    global KERNEL_MEMO_BYTES
+    KERNEL_MEMO_BYTES = 0.0 if n_bytes is None else float(n_bytes)
+    _kernel_memo_evict(KERNEL_MEMO_BYTES)
+
+def clear_kernel_memo():
+    _kernel_memo_evict(0)
+
+def _kernel_memo_evict(limit, provider_id=None):
+    if provider_id is not None:
+        for k in [k for k in _kernel_memo if k[0] == provider_id]:
+            _kernel_memo_bytes[0] -= _kernel_memo.pop(k)[0].nbytes
+        return
+    while _kernel_memo and _kernel_memo_bytes[0] > limit:
+        _, (dropped, _) = _kernel_memo.popitem(last=False)
+        _kernel_memo_bytes[0] -= dropped.nbytes
+        KERNEL_MEMO_STATS["dropped"] += 1
+
+def kernel_memo_summary():
+    s = KERNEL_MEMO_STATS
+    return (f"{s['hits']} hits (saved about {s['saved s']:.1f} s), {s['stored']} stored, {s['dropped']} dropped, "
+            f"{s['too large']} too large; {len(_kernel_memo)} kept, {_kernel_memo_bytes[0] / 1e9:.2f} GB "
+            f"(limit {KERNEL_MEMO_BYTES / 1e9:.2f} GB)")
+
 from hummr_dens import fast_np
+from hummr_dens import sigma_route
 
 from dens_util import adjoint_name
 from spin_tensors import reversal, cg2
 
 STREAMED_MIN_OPS = 4    # types with at least this many operators are streamed, the others kept explicitly
+# The provider's budget P (memory_budget of the constructor): P/2 for hummr's density engines (the engine limit of
+# the fragment; one shared hummr instance for a homodimer), EXPLICIT_FRACTION of the other half (P/4) for the LRU
+# cache of explicit densities (_native), CACHED_DENSITY_FRACTION of it (P/8) for the transformed densities and as the
+# size of the transient chunks; the rest of P for live data.  With apply_memory_budget (B/2 per fragment, B/8 and B/16
+# for the pre-contraction caches) the caches of a dimer add up to 13/16 B (before: up to 1.4 B, see
+# mains/xr_performance_optimizations.md)
+EXPLICIT_FRACTION = 0.5
 CACHED_DENSITY_FRACTION = 0.25    # largest explicit density channel (of the cache) built at once, see _prefer_cached, _chunked
 CHUNK_MEMO_SIZE = 4               # requests whose results for the other channels _chunked keeps
 CHUNK_CHANNELS_GUESS = 4          # channels per sector pair assumed by _chunked before the first chunk
@@ -68,6 +158,27 @@ TRANSFORM_CHUNK_BYTES = None    # (tests: the bytes per chunk instead of CACHED_
 # within the cache (KERNEL_CHUNK_BYTES for tests; smaller chunks repeat the bra side: 6-31G with single kets 2x slower)
 KERNEL_REST_PATHS = 5
 KERNEL_CHUNK_BYTES = None
+# _kernel_batched: the contractions of the types with at least BATCH_MIN_OPS operators with up to BATCH_MAX_TENSORS
+# tensors (per density type and slot pattern) in one kernel pass, XR_KERNEL_BATCH=0 switches it off
+KERNEL_BATCH = os.environ.get("XR_KERNEL_BATCH", "1") == "1"
+# _prefer_cached: explicit densities for the contractions with small outputs as well if all channels of the sector
+# pair fit into CACHED_DENSITY_FRACTION of the cache, XR_EXPLICIT_REUSE=0 switches it off
+EXPLICIT_REUSE = os.environ.get("XR_EXPLICIT_REUSE", "1") == "1"
+REUSE_FRACTION = 1 / 16
+BATCH_MIN_OPS = 5
+BATCH_MAX_TENSORS = int(os.environ.get("XR_BATCH_MAX_TENSORS", 8))
+BATCH_MEMO_FRACTION = 1 / 16
+BATCH_MAX_UNUSED = 2
+BATCH_DEBUG = os.environ.get("XR_BATCH_DEBUG", "") == "1"
+INSTANCES = weakref.WeakSet()    # the live providers (memory diagnostics, cache_bytes)
+ROUTE_CALLS = {}                  # the routes of the active contractions of all providers, printed at exit
+def _count(provider, key, n=1):
+    provider.calls[key] = provider.calls.get(key, 0) + n
+    ROUTE_CALLS[key] = ROUTE_CALLS.get(key, 0) + n
+import atexit
+atexit.register(lambda: ROUTE_CALLS and print("streamed density routes:", dict(sorted(ROUTE_CALLS.items()))))
+atexit.register(sigma_route.print_stats)
+KERNEL_BENCH = os.environ.get("XR_KERNEL_BENCH", "") == "1"
 
 
 class StreamedDensityType:
@@ -178,8 +289,16 @@ class StreamedDensities:
         if memory_budget is not None:
             fragment._engine.set_density_cache_limit(int(memory_budget / 2))
         self._cache, self._cache_bytes = OrderedDict(), 0
+        self._memo_finalizer = None    # (drops this provider's entries of the kernel memo, see _kernel)
+        self._bench_seen = {}
+        self._batch_memo, self._batch_recipes, self._batch_bytes = OrderedDict(), {}, 0    # see _kernel_batched
+        self._reuse_cache, self._reuse_bytes, self._reuse_pending = OrderedDict(), 0, False    # see _native
+        INSTANCES.add(self)
         self._chunk_memo, self._n_channels = OrderedDict(), {}    # see _chunked
         self._eye = None                                          # identity of the active space (_two_stage)
+        # the V contractions of the 5-/6-index types on their rank-0 pairs (sigma_route.py; needs selected spaces)
+        self._sigma_route = sigma_route.SigmaRoute(self) if sigma_route.SIGMA_ROUTE and kernel and \
+                            getattr(fragment, "selected", False) else None
         self._transform_memo, self._transform_bytes = OrderedDict(), 0    # see _transformed
         self.native = set()    # names of the types hummr computes (lowering and self-adjoint) up to xr_level
         for level in range(xr_level + 1):
@@ -195,15 +314,18 @@ class StreamedDensities:
     # public: one contraction of a density of the Python convention
     # ------------------------------------------------------------------------------------------------------------
 
-    def contract(self, name, chg_pair, channel, rho_labels, operands):
+    def contract(self, name, chg_pair, channel, rho_labels, operands, slot_orbitals=None):
         """
         sum over the contracted labels of rho[name][chg_pair][channel](0, 1, *rho_labels) times the operands
         [(array, labels)], with rho_labels in the canonical slot order of the density (views already applied).
         Output axes: the integer labels in increasing order (0 and 1 the bra and ket states).
+        slot_orbitals: {free label: active orbitals} the caller needs on these free slots only; hummr's kernel then
+        skips the other orbitals (their entries are zero), the other routes compute them anyway (only a speedup)
         """
         labels = [0, 1] + list(rho_labels) + [l for _, ls in operands for l in ls]
         out = sorted({l for l in labels if isinstance(l, int)})
-        return self._full(name, tuple(chg_pair), tuple(channel), (0, 1), list(rho_labels), operands, out, False)
+        return self._full(name, tuple(chg_pair), tuple(channel), (0, 1), list(rho_labels), operands, out, False,
+                          slot_orbitals or None)
 
     def contract_transformed(self, name, chg_pair, channel, rho_labels, matrices, operands):
         """
@@ -253,9 +375,9 @@ class StreamedDensities:
         # self-adjoint types are computed for mult_bra <= mult_ket (equal charges), see CIManager
         return not (adjoint_name(name) == name and chg_pair[0] == chg_pair[1] and channel[0] > channel[1])
 
-    def _full(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped):
+    def _full(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, slot_orbitals=None):
         if self._is_native_channel(name, chg_pair, channel):
-            return self._embedded(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped)
+            return self._embedded(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, slot_orbitals)
         # X = name from its adjoint Y: rho^X_BA(P) = sum_P' c(P,P') ratio rho^Y_AB(P') with Y's slot j carrying the
         # index of X's slot perm[j] (dens_util.reversed_densities_spin_adapt)
         mult_x_bra, mult_x_ket, rank2, restr, path_x = channel
@@ -275,7 +397,7 @@ class StreamedDensities:
         result = None
         for path_y, coef in coefs.items():
             term = self._embedded(name_y, (chg_pair[1], chg_pair[0]), (mult_a, mult_b, rank2, restr, path_y), y_states,
-                                  y_labels, operands, out, not swapped)
+                                  y_labels, operands, out, not swapped, slot_orbitals)
             if self.n_core:
                 term *= coef * ratio
             else:
@@ -290,10 +412,10 @@ class StreamedDensities:
     # frozen core
     # ------------------------------------------------------------------------------------------------------------
 
-    def _embedded(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped):
+    def _embedded(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, slot_orbitals=None):
         """contraction of a native density embedded into the full MO space (frozen_core.embed, contracted)"""
         if self.n_core == 0:
-            return self._active(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped)
+            return self._active(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, slot_orbitals)
         from frozen_core import core_terms
         n_c, n_a = name.count("c"), name.count("a")
         N = n_c + n_a
@@ -379,7 +501,7 @@ class StreamedDensities:
     # active densities
     # ------------------------------------------------------------------------------------------------------------
 
-    def _active(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped):
+    def _active(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, slot_orbitals=None):
         if name == "":
             mult = channel[1]
             if self.overlaps is None:
@@ -390,15 +512,25 @@ class StreamedDensities:
         elif len(name) < STREAMED_MIN_OPS:
             rho = self.active_small[swapped][name][chg_pair][channel]
         else:
+            sig = self._sigma(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped)
+            if sig is not None:
+                return sig
             marked = _marked_slots(orb_labels, operands)
             if marked is not None:
                 return self._two_stage(name, chg_pair, channel, state_labels, orb_labels, marked, out, swapped)
-            if self.kernel and not self._prefer_cached(orb_labels, operands, chg_pair, channel, swapped):
-                result = self._kernel(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped)
+            self._reuse_pending = False
+            restricted = slot_orbitals is not None and any(isinstance(l, int) and l in slot_orbitals for l in orb_labels)
+            if self.kernel and (restricted or not self._prefer_cached(orb_labels, operands, chg_pair, channel, swapped)):
+                result = self._kernel(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped,
+                                      slot_orbitals if restricted else None)
+                if result is not None and restricted:
+                    _count(self, "kernel_restricted")
                 if result is not None:
-                    self.calls["kernel"] += 1
+                    _count(self, "kernel")
+                    if KERNEL_BENCH and len(name) >= 5 and not restricted:
+                        self._bench(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, result)
                     return result
-            self.calls["explicit"] += 1
+            _count(self, "explicit")
             bra_sector, ket_sector = (chg_pair[0], channel[0]), (chg_pair[1], channel[1])
             factors = _slot_matrices(orb_labels, operands, out)
             if factors is not None and self.memory_budget is not None:
@@ -406,8 +538,72 @@ class StreamedDensities:
                                          swapped)
             if self._too_large(name, bra_sector, ket_sector, swapped):
                 return self._chunked(name, channel, bra_sector, ket_sector, state_labels, orb_labels, operands, out, swapped)
-            rho = self._native(name, channel[3], bra_sector, ket_sector, swapped)[channel]
+            reuse, self._reuse_pending = self._reuse_pending, False
+            rho = self._native(name, channel[3], bra_sector, ket_sector, swapped, reuse)[channel]
         return contract_labelled([(rho, list(state_labels) + list(orb_labels))] + list(operands), out)
+
+    def _sigma(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped):
+        """the contractions of the 5-/6-index types with the fragment's V on their two rank-0 pairs by the sigma route
+        (sigma_route.py), None for all others"""
+        if self._sigma_route is None:
+            return None
+        spec = self._sigma_route.match(name, channel, orb_labels, operands)
+        if spec is None:
+            return None
+        W, free, t_free = spec
+        bra_vecs, ket_vecs = self._sector_states((chg_pair[0], channel[0]), (chg_pair[1], channel[1]), swapped)
+        result = self._sigma_route.compute(name, chg_pair, channel, W, free, bra_vecs, ket_vecs, swapped)
+        cg = self._cg_factor(channel)
+        result *= 1.0 / cg
+        labels = list(state_labels) + [orb_labels[s] for s in free] + list(t_free)
+        result = np.transpose(result, [labels.index(l) for l in out])
+        _count(self, "sigma")
+        if sigma_route.SIGMA_CHECK:
+            ref = self._kernel(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped)
+            err = np.abs(result - ref).max()
+            print(f"SIGMA_CHECK {name} {chg_pair} {channel} swapped {swapped}: max |sigma - kernel| {err:.2e} "
+                  f"(max |kernel| {np.abs(ref).max():.2e})", flush=True)
+        return result
+
+    def _bench(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, result):
+        """XR_KERNEL_BENCH=1 (diagnostics): the kernel call vs the explicit density of the sector pair (built once) and
+        the contraction from it, timed again for the first calls of each sector pair"""
+        import time
+        bra_sector, ket_sector = (chg_pair[0], channel[0]), (chg_pair[1], channel[1])
+        key = (name, channel[3], bra_sector, ket_sector, swapped)
+        n = self._bench_seen.get(key, 0)
+        self._bench_seen[key] = n + 1
+        if n >= 3:
+            return
+        t0 = time.time()
+        r = self._kernel(name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped)
+        t1 = time.time()
+        built = key in self._cache
+        rho = self._native(name, channel[3], bra_sector, ket_sector, swapped)[channel]
+        t2 = time.time()
+        r2 = contract_labelled([(rho, list(state_labels) + list(orb_labels))] + list(operands), out)
+        t3 = time.time()
+        tensor = np.ascontiguousarray(np.asarray(operands[0][0]))
+        t_labels = list(operands[0][1])
+        stacked = np.ascontiguousarray(np.stack([tensor] * 4, axis=-1))
+        slot_axis = [t_labels.index(l) if not isinstance(l, int) else -1 for l in orb_labels]
+        bra_vecs, ket_vecs = self._sector_states(bra_sector, ket_sector, swapped)
+        args = (name.count("c"), name.count("a"), channel[3], bra_sector, ket_sector, bra_vecs, ket_vecs, channel, slot_axis)
+        t4 = time.time()
+        raw4 = np.asarray(self.fragment.contract_density_sector(*args, stacked, None))
+        t5 = time.time()
+        raw1 = np.asarray(self.fragment.contract_density_sector(*args, tensor, None))
+        t6 = time.time()
+        diff4 = np.max(np.abs(raw4[..., 0] - raw1))
+        nb = sum(a.nbytes for a in self._cache[key].values())
+        print(f"KERNEL_BENCH {name} {bra_sector}->{ket_sector} ch {channel[:4]} labels {orb_labels}: kernel {t1-t0:.2f} s, "
+              f"explicit build {t2-t1:.2f} s ({'cached' if built else 'new'}, {nb/1e9:.2f} GB all channels), "
+              f"contraction {t3-t2:.3f} s, max diff {np.max(np.abs(np.asarray(r2) - np.asarray(result))):.1e}; "
+              f"raw kernel 1 tensor {t6-t5:.2f} s, 4 stacked {t5-t4:.2f} s (diff {diff4:.1e})", flush=True)
+
+    def cache_bytes(self):
+        """bytes of the explicit densities and transformed densities cached by this provider"""
+        return self._cache_bytes + getattr(self, "_transform_bytes", 0) + self._batch_bytes + self._reuse_bytes
 
     def _sector_states(self, bra_sector, ket_sector, swapped):
         bra, ket = (self.ket, self.bra) if swapped else (self.bra, self.ket)
@@ -640,14 +836,30 @@ class StreamedDensities:
         free_t = [axis for axis, label in enumerate(t_labels) if label not in orb_labels]
         out_size = n_act ** sum(isinstance(l, int) for l in orb_labels) * int(np.prod([tensor.shape[a] for a in free_t]))
         if out_size * n_act < n_act ** len(orb_labels):
-            return False
+            # a small output: hummr's kernel avoids the explicit density, unless all channels of the sector pair fit
+            # into the reuse cache (REUSE_FRACTION of the cache, EXPLICIT_REUSE): one build then serves all contractions of
+            # the sector pair (naphthalene dimer, 5-index types: build 0.9 s for all channels, each contraction
+            # 0.03 s, a kernel call 3.2 s; ~8 contractions per sector pair in XR[2])
+            if not EXPLICIT_REUSE:
+                return False
+            try:
+                bra_vecs, ket_vecs = self._sector_states((chg_pair[0], channel[0]), (chg_pair[1], channel[1]), swapped)
+            except KeyError:
+                return False
+            n_channels = CHUNK_CHANNELS_GUESS    # (channels per sector pair, an estimate)
+            # (kept in the small reuse cache only, which they have to fit: they are needed while the contractions of
+            #  their sector pair are evaluated, see _native)
+            self._reuse_pending = 8 * len(bra_vecs) * len(ket_vecs) * n_act ** len(orb_labels) * n_channels \
+                                  <= REUSE_FRACTION * self.memory_budget
+            return self._reuse_pending
         try:
             return not self._too_large("x" * len(orb_labels), (chg_pair[0], channel[0]), (chg_pair[1], channel[1]), swapped)
         except KeyError:
             return False
 
-    def _kernel(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped):
-        """the active contraction done by hummr directly, None if the pattern is not supported"""
+    def _kernel(self, name, chg_pair, channel, state_labels, orb_labels, operands, out, swapped, slot_orbitals=None):
+        """the active contraction done by hummr directly, None if the pattern is not supported (results kept in the
+        kernel memo, see KERNEL_MEMO_BYTES)"""
         if len(operands) != 1:
             return None
         tensor, t_labels = operands[0]
@@ -660,6 +872,55 @@ class StreamedDensities:
         if any(not isinstance(l, int) and l not in t_labels for l in orb_labels):
             return None                                       # density index summed without the tensor
         slot_axis = [t_labels.index(l) if not isinstance(l, int) else -1 for l in orb_labels]
+        restrict = None if slot_orbitals is None else \
+                   [slot_orbitals.get(l) if isinstance(l, int) else None for l in orb_labels]
+        # (the result before the transposition to out: bra, ket, the free density slots, the free tensor axes)
+        labels = list(state_labels) + [l for l in orb_labels if isinstance(l, int)] \
+                 + [l for a, l in enumerate(t_labels) if a not in slot_axis]
+        perm = [labels.index(l) for l in out]
+        timed = KERNEL_STATS is not None or KERNEL_MEMO_BYTES > 0
+        if timed:
+            import time
+            t0 = time.perf_counter()
+        key = None
+        if KERNEL_STATS is not None or KERNEL_MEMO_BYTES > 0:
+            import hashlib
+            arr = np.ascontiguousarray(np.asarray(tensor))
+            key = (name, tuple(chg_pair), tuple(channel), bool(swapped), tuple(slot_axis),
+                   None if restrict is None else tuple(None if r is None else tuple(np.asarray(r).ravel().tolist())
+                                                       for r in restrict),
+                   arr.shape, arr.dtype.str, hashlib.blake2b(arr.view(np.uint8).ravel(), digest_size=16).digest())
+        if KERNEL_MEMO_BYTES > 0:
+            hit = _kernel_memo.get((id(self), key))
+            if hit is not None:
+                result, dt = hit
+                _kernel_memo.move_to_end((id(self), key))
+                KERNEL_MEMO_STATS["hits"] += 1
+                KERNEL_MEMO_STATS["saved s"] += dt
+                _count(self, "kernel_memo_hits")
+                if KERNEL_STATS is not None:
+                    _kernel_stat((id(self),) + key, 0.0, memo=True)
+                return np.array(np.transpose(result, perm))    # (the callers own their results, e.g. scale them in place)
+        result = self._kernel_impl(name, chg_pair, channel, swapped, tensor, slot_axis, restrict)
+        if timed:
+            dt = time.perf_counter() - t0
+            if KERNEL_STATS is not None:
+                _kernel_stat((id(self),) + key, dt)
+            if KERNEL_MEMO_BYTES > 0:
+                if result.nbytes > KERNEL_MEMO_BYTES / 4:
+                    KERNEL_MEMO_STATS["too large"] += 1
+                else:
+                    if not self._memo_finalizer:
+                        self._memo_finalizer = weakref.finalize(self, _kernel_memo_evict, 0, id(self))
+                    kept = np.array(result)
+                    kept.flags.writeable = False
+                    _kernel_memo[(id(self), key)] = (kept, dt)
+                    _kernel_memo_bytes[0] += result.nbytes
+                    KERNEL_MEMO_STATS["stored"] += 1
+                    _kernel_memo_evict(KERNEL_MEMO_BYTES)
+        return np.transpose(result, perm)
+
+    def _kernel_impl(self, name, chg_pair, channel, swapped, tensor, slot_axis, restrict):
         cg = self._cg_factor(channel)
         if abs(cg) < 1e-12:
             raise KeyError(f"the channel {channel} of {name} vanishes")
@@ -670,30 +931,95 @@ class StreamedDensities:
         except KeyError:
             raise KeyError(f"no states for the density {name} between {bra_sector} and {ket_sector}")
         limit = None if self.memory_budget is None else \
-                self.memory_budget if KERNEL_CHUNK_BYTES is None else KERNEL_CHUNK_BYTES
+                CACHED_DENSITY_FRACTION * self.memory_budget if KERNEL_CHUNK_BYTES is None else KERNEL_CHUNK_BYTES
         per_ket = 8 * len(bra_vecs) * self.n_act ** (len(name) - 2) * KERNEL_REST_PATHS
         chunk = len(ket_vecs) if limit is None or len(name) < 4 else max(1, int(limit // per_ket))
-        if chunk >= len(ket_vecs):
+        if chunk >= len(ket_vecs) and restrict is None and KERNEL_BATCH and len(name) >= BATCH_MIN_OPS:
+            result = self._kernel_batched(name, channel, bra_sector, ket_sector, bra_vecs, ket_vecs, slot_axis, tensor,
+                                          swapped)
+        elif chunk >= len(ket_vecs):
             result = self.fragment.contract_density_sector(name.count("c"), name.count("a"), channel[3], bra_sector,
-                                                           ket_sector, bra_vecs, ket_vecs, channel, slot_axis, tensor)
+                                                           ket_sector, bra_vecs, ket_vecs, channel, slot_axis, tensor,
+                                                           restrict)
         else:
             # (the result is linear in the kets: their chunks side by side)
             result = np.concatenate([np.asarray(self.fragment.contract_density_sector(
                                          name.count("c"), name.count("a"), channel[3], bra_sector, ket_sector, bra_vecs,
-                                         ket_vecs[k0:k0 + chunk], channel, slot_axis, tensor))
+                                         ket_vecs[k0:k0 + chunk], channel, slot_axis, tensor, restrict))
                                      for k0 in range(0, len(ket_vecs), chunk)], axis=1)
         result = np.asarray(result)
+        if not result.flags.writeable:
+            result = np.array(result)
         result *= 1.0 / cg                   # CG convention (in place, the array is new)
-        labels = list(state_labels) + [l for l in orb_labels if isinstance(l, int)] \
-                 + [l for a, l in enumerate(t_labels) if a not in slot_axis]
-        return np.transpose(result, [labels.index(l) for l in out])
+        return result
 
-    def _native(self, name, restr, bra_sector, ket_sector, swapped):
-        """active densities (CG convention) of all channels of one sector pair, built by hummr (LRU cache)"""
+    def _kernel_batched(self, name, channel, bra_sector, ket_sector, bra_vecs, ket_vecs, old_axis, tensor, swapped):
+        """
+        hummr's kernel for one tensor, together with the other tensors this density type was contracted with on the
+        same slots before (the same pattern for another sector pair or channel): stacked along an extra free axis,
+        the density chains of one pass serve all of them (naphthalene dimer XR[2]: the 5-index types with the four
+        V blocks of dV1 and V on their slots); the results of the others are kept until they are requested
+        (BATCH_MEMO_FRACTION of the budget, least recently computed dropped)
+        """
+        # (canonical axis order of the tensor: the axes of the contracted slots in slot order, then its free axes in
+        #  their order, which keeps the output layout; requests contracting the same slots then share a stack)
+        tensor = np.asarray(tensor, dtype=float)
+        contracted = [a for a in old_axis if a >= 0]
+        free_axes = [a for a in range(tensor.ndim) if a not in contracted]
+        tensor = np.ascontiguousarray(np.transpose(tensor, contracted + free_axes))
+        slot_axis = [-1] * len(old_axis)
+        for j, slot in enumerate(i for i, a in enumerate(old_axis) if a >= 0):
+            slot_axis[slot] = j
+        pattern = (name, swapped, tuple(slot_axis), tensor.shape)
+        sector = (bra_sector, ket_sector, tuple(channel))
+        tkey = (tensor.shape, hash(tensor.tobytes()))
+        memo = self._batch_memo.pop((pattern, sector, tkey), None)
+        recipe = self._batch_recipes.setdefault(pattern, OrderedDict())
+        if BATCH_DEBUG:
+            print("BATCH", id(self) % 10000, pattern, sector, tkey[1] % 100000, "hit" if memo is not None else "miss",
+                  [(k[1] % 100000, e[1]) for k, e in recipe.items()], flush=True)
+        if memo is not None:
+            self._batch_bytes -= memo.nbytes
+            if tkey in recipe:
+                recipe[tkey][1] = 0    # (used: stays a companion)
+            _count(self, "batch_hits", 1)
+            return memo
+        # (companions whose results were computed twice in a row without being requested are not stacked any more)
+        others = [(k, e[0]) for k, e in recipe.items()
+                  if k != tkey and e[1] < BATCH_MAX_UNUSED and (pattern, sector, k) not in self._batch_memo]
+        args = (name.count("c"), name.count("a"), channel[3], bra_sector, ket_sector, bra_vecs, ket_vecs, channel, slot_axis)
+        recipe[tkey] = [tensor, 0]
+        recipe.move_to_end(tkey)
+        while len(recipe) > BATCH_MAX_TENSORS:
+            recipe.popitem(last=False)
+        if not others:
+            _count(self, "batch_single", 1)
+            return self.fragment.contract_density_sector(*args, tensor, None)
+        stacked = np.ascontiguousarray(np.stack([tensor] + [t for _, t in others], axis=-1))
+        result = np.asarray(self.fragment.contract_density_sector(*args, stacked, None))
+        _count(self, "batched", 1)
+        _count(self, "batch_rows", len(others))
+        for i, (k, _) in enumerate(others, start=1):
+            if k in recipe:
+                recipe[k][1] += 1
+            part = np.ascontiguousarray(result[..., i])
+            self._batch_memo[(pattern, sector, k)] = part
+            self._batch_bytes += part.nbytes
+        limit = None if self.memory_budget is None else BATCH_MEMO_FRACTION * self.memory_budget
+        while limit is not None and self._batch_bytes > limit and self._batch_memo:
+            _, dropped = self._batch_memo.popitem(last=False)
+            self._batch_bytes -= dropped.nbytes
+            _count(self, "batch_dropped", 1)
+        return np.ascontiguousarray(result[..., 0])
+
+    def _native(self, name, restr, bra_sector, ket_sector, swapped, reuse=False):
+        """active densities (CG convention) of all channels of one sector pair, built by hummr (LRU cache; reuse: the
+        small LRU cache of the densities taken for small-output contractions, see _prefer_cached)"""
         key = (name, restr, bra_sector, ket_sector, swapped)
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
+        for cache in (self._cache, self._reuse_cache):
+            if key in cache:
+                cache.move_to_end(key)
+                return cache[key]
         bra, ket = (self.ket, self.bra) if swapped else (self.bra, self.ket)
         try:
             bra_vecs, ket_vecs = bra[bra_sector[0]][bra_sector[1]], ket[ket_sector[0]][ket_sector[1]]
@@ -703,9 +1029,16 @@ class StreamedDensities:
                                             bra_vecs, ket_vecs)
         data = {channel: self._to_cg(name, channel, np.asarray(array)) for channel, array in data.items()}
         n_bytes = sum(array.nbytes for array in data.values())
+        if reuse:
+            self._reuse_cache[key] = data
+            self._reuse_bytes += n_bytes
+            while self._reuse_bytes > REUSE_FRACTION * self.memory_budget and len(self._reuse_cache) > 1:
+                _, evicted = self._reuse_cache.popitem(last=False)
+                self._reuse_bytes -= sum(array.nbytes for array in evicted.values())
+            return data
         self._cache[key] = data
         self._cache_bytes += n_bytes
-        while self.memory_budget is not None and self._cache_bytes > self.memory_budget and len(self._cache) > 1:
+        while self.memory_budget is not None and self._cache_bytes > EXPLICIT_FRACTION * self.memory_budget and len(self._cache) > 1:
             _, evicted = self._cache.popitem(last=False)
             self._cache_bytes -= sum(array.nbytes for array in evicted.values())
         return data

@@ -46,7 +46,7 @@ from functools import lru_cache
 from qode.util import struct, timer
 from qode.util.dynamic_array import dynamic_array, wrap, cached
 from qode.math.tensornet import raw
-from get_ints import tensorly_wrapper, pair_compressed, factorized_wrapper
+from get_ints import tensor_wrapper, pair_compressed, factorized_wrapper
 from get_xr_result_spin_adapt import S_term_blocks
 import XR_term
 import diagram_lists as D
@@ -60,32 +60,42 @@ def ninej2(*args2):
     return float(wigner_9j(*[Rational(a, 2) for a in args2], prec=None))
 
 
+def _per_fragment_mos(strong_mo):
+    """[[MO indices of fragment 0], [of fragment 1]] from a number or list (the same on both fragments) or a pair of
+    lists (per fragment)"""
+    if np.ndim(strong_mo) == 2 or (isinstance(strong_mo, (list, tuple)) and len(strong_mo) == 2
+                                   and all(isinstance(x, (list, tuple, np.ndarray, range)) for x in strong_mo)):
+        return [[int(x) for x in np.atleast_1d(m)] for m in strong_mo]
+    return [[int(x) for x in np.atleast_1d(strong_mo)]] * 2
+
+
 def weak_overlap_ints(ints, strong_mo):
-    """ints with the strong pairs (MO indices strong_mo, a number or a list, on both fragments) removed from the
+    """ints with the strong pairs (MO indices strong_mo, a number or a list on both fragments, or a pair of lists per
+    fragment) removed from the
     inter-fragment blocks of the symmetric S (the S of the weak overlap series; in the corresponding-orbital basis S_AB
     is diagonal).  For a pair-compressed S (get_ints with pair_thresh) the weak S is the product of the pair factors
     without the strong pairs, returned as S_factors (precontract_pairs.precontract_S, diagrams/pair_slots.py)"""
-    strong_mo = list(np.atleast_1d(strong_mo))
+    strong_mo = _per_fragment_mos(strong_mo)
     S = ints[0].S
     factors = getattr(ints[0], "S_factors", None)
     if factors is None:
         def block(i, j):
             B = np.array(raw(S[i, j]), dtype=float, copy=True)
             if i != j:
-                B[strong_mo, :] = 0.0
-                B[:, strong_mo] = 0.0
+                B[strong_mo[i], :] = 0.0
+                B[:, strong_mo[j]] = 0.0
             return B
         S_raw = dynamic_array(block, S.ranges)
-        return (struct(S=wrap(S_raw, [cached, tensorly_wrapper(timer())])),) + tuple(ints[1:])
+        return (struct(S=wrap(S_raw, [cached, tensor_wrapper(timer())])),) + tuple(ints[1:])
     def weak_factors(i, j):
         L, R = factors[i, j]
         # a strong pair is the factor column on its strong orbital (unit vectors in the corresponding orbitals)
         norms = np.linalg.norm(L, axis=0) * np.linalg.norm(R, axis=0)
         on_strong = np.zeros(L.shape[1], dtype=bool)
-        for mo in strong_mo:
-            col = np.abs(L[mo]) * np.abs(R[mo]) > 0.5 * norms
+        for mo_i, mo_j in zip(strong_mo[i], strong_mo[j]):
+            col = np.abs(L[mo_i]) * np.abs(R[mo_j]) > 0.5 * norms
             if col.sum() != 1:
-                raise RuntimeError(f"weak_overlap_ints: no unique strong pair (MO {mo}) among the pair factors of S[{i}, {j}]")
+                raise RuntimeError(f"weak_overlap_ints: no unique strong pair (MOs {mo_i}, {mo_j}) among the pair factors of S[{i}, {j}]")
             on_strong |= col
         keep = ~on_strong
         if not keep.any():
@@ -96,14 +106,17 @@ def weak_overlap_ints(ints, strong_mo):
     return (struct(S=wrap(S_raw, [cached, factorized_wrapper(w_factors, timer())]), S_factors=w_factors),) + tuple(ints[1:])
 
 
-def product_states(states, target_mult=1):
-    """the singlet product states (sector A, i_A, sector B, i_B) in the order of the prototype (bridge_det.setup):
-    sector pairs sorted, total charge 0, equal multiplicities"""
+def product_states(states, target_mult=1, target_charge=0):
+    """the product states (sector A, i_A, sector B, i_B) coupled to the total charge and multiplicity, in the order of
+    the prototype (bridge_det.setup): sector pairs sorted, charges adding up to target_charge, multiplicities that can
+    couple to target_mult (the singlet: equal multiplicities)"""
     keys = [sorted((chg, mult) for chg, by_mult in states[f].items() for mult, vecs in by_mult.items() if len(vecs)) for f in range(2)]
+    S2 = target_mult - 1
     out = []
     for kA in keys[0]:
         for kB in keys[1]:
-            if kA[0] + kB[0] == 0 and kA[1] == kB[1]:
+            if kA[0] + kB[0] == target_charge and abs(kA[1] - kB[1]) <= S2 <= kA[1] + kB[1] - 2 \
+                    and (kA[1] + kB[1] - S2) % 2 == 0:
                 for iA in range(len(states[0][kA[0]][kA[1]])):
                     for iB in range(len(states[1][kB[0]][kB[1]])):
                         out.append((kA, iA, kB, iB))
@@ -117,19 +130,93 @@ def active_integrals(ints, n_core, n_act):
     H = sum M a+_p a~_q + 1/2 sum G a+_p a+_q a~_s a~_r).  XR's spatial V is half of it, <p q|r s> = 2 V[p, q, r, s]
     (verified against the brute-force integrals, Be2 6-31G)"""
     bior = ints[1]
-    act, core = slice(n_core, n_core + n_act), slice(0, n_core)
+    n_core, n_act = [int(x) for x in np.broadcast_to(n_core, 2)], [int(x) for x in np.broadcast_to(n_act, 2)]
+    act = [slice(n_core[f], n_core[f] + n_act[f]) for f in range(2)]
+    core = [slice(0, n_core[f]) for f in range(2)]
     blk = lambda X, *idx: np.asarray(raw(X[idx]))
     M, V = {}, {}
     for f1, f2 in itertools.product(range(2), repeat=2):
         m = blk(bior.T, f1, f2) + sum(blk(bior.U, nuc, f1, f2) for nuc in range(2))
         for g in range(2):
-            m = m + 4 * np.einsum("pcqc->pq", blk(bior.V, f1, g, f2, g)[:, core, :, core]) \
-                  - 2 * np.einsum("pccq->pq", blk(bior.V, f1, g, g, f2)[:, core, core, :])
-        M[f1, f2] = m[act, act]
+            m = m + 4 * np.einsum("pcqc->pq", blk(bior.V, f1, g, f2, g)[:, core[g], :, core[g]]) \
+                  - 2 * np.einsum("pccq->pq", blk(bior.V, f1, g, g, f2)[:, core[g], core[g], :])
+        M[f1, f2] = m[act[f1], act[f2]]
     for fs in itertools.product(range(2), repeat=4):
-        V[fs] = 2 * blk(bior.V, *fs)[act, act, act, act]
+        V[fs] = 2 * blk(bior.V, *fs)[tuple(act[f] for f in fs)]
     return M, V
 
+
+
+# XR_BRIDGE_MEMDEBUG=1: per stage of BridgeAssembly.compute the time, the peak RSS (sampled every 0.2 s by a thread)
+# and memory_report at its end (where the bridge's memory goes, see the Cu2+ K = 1 scans: ~90 GB at 1.80 A)
+import os as _os
+import time as _time
+# XR_BRIDGE_ANALYSIS=1 (projected assembly): the ranks of the product-state components per weak sector, the size of
+# the weak-dimer contractions against a fragment-level projection, and per sector block of the order-2 terms its
+# evaluation time and the largest projected contribution (screening potential); with XR_KERNEL_STATS=1 also the
+# hummr kernel recomputations by (S_w, term)
+BRIDGE_ANALYSIS = _os.environ.get("XR_BRIDGE_ANALYSIS", "") == "1"
+
+def _kernel_context(ctx):
+    try:
+        from hummr_dens import streamed
+    except ImportError:
+        return
+    streamed.KERNEL_CONTEXT[0] = ctx
+BRIDGE_MEMDEBUG = _os.environ.get("XR_BRIDGE_MEMDEBUG", "") == "1"
+# drop the memoized diagram blocks of diagrammatic_expansion.blocks after each dimer_matrix of the bridge (they are
+# not reused there; XR_BRIDGE_DROP_BLOCKS=0 keeps them, for comparisons)
+DROP_BLOCK_RESULTS = _os.environ.get("XR_BRIDGE_DROP_BLOCKS", "1") != "0"
+
+
+class _StageMonitor(object):
+    def __init__(self):
+        import threading, time as _t
+        self._t, self.peak, self._stop = _t, 0, False
+        self.t0 = _t.time()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self.trace = _os.environ.get("XR_BRIDGE_TRACEMALLOC", "0") == "1"
+        if self.trace:
+            import tracemalloc
+            tracemalloc.start(8)
+
+    @staticmethod
+    def rss():
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+        return 0
+
+    def _run(self):
+        while not self._stop:
+            self.peak = max(self.peak, self.rss())
+            self._t.sleep(0.2)
+
+    def stage(self, name):
+        from get_xr_result_spin_adapt import memory_report
+        self.peak = max(self.peak, self.rss())
+        import precontract as _pc
+        print(f"BRIDGE MEMDEBUG [{name}] {self._t.time() - self.t0:.1f} s, peak RSS {self.peak / 1e9:.2f} GB, now "
+              f"{self.rss() / 1e9:.2f} GB; precontract small <=1MB stored {_pc._unbounded_count} / "
+              f"{_pc._unbounded_bytes / 1e9:.2f} GB (cumulative), small >1MB {_pc._small_bytes / 1e9:.2f} GB, large "
+              f"{_pc._large_bytes / 1e9:.2f} GB", flush=True)
+        memory_report(f"bridge {name}")
+        if self.trace:
+            import tracemalloc
+            snap = tracemalloc.take_snapshot()
+            stats = snap.statistics("traceback")
+            print(f"BRIDGE TRACE [{name}] traced total {sum(s.size for s in stats) / 1e9:.2f} GB in {len(stats)} "
+                  f"tracebacks", flush=True)
+            for st in stats[:6]:
+                print(f"BRIDGE TRACE   {st.size / 1e9:.3f} GB in {st.count} blocks:", flush=True)
+                for fr in st.traceback.format()[-16:]:
+                    print(f"BRIDGE TRACE      {fr}", flush=True)
+        self.peak, self.t0 = self.rss(), self._t.time()
+
+    def close(self):
+        self._stop = True
 
 class BridgeAssembly(object):
     """
@@ -140,28 +227,39 @@ class BridgeAssembly(object):
         weak_dens:    per fragment the densities of the weak bases (build_frag_densities, xr_level 2 for the
                       Hamiltonian, with add_extra_densities)
         ints:         the integrals in the corresponding-orbital basis
-        strong_mo:    MO indices of the K strong orbitals (increasing; the same on both fragments; a number for K = 1),
-                      sigma their overlaps
-        n_val:        active electrons of the neutral fragment (N of a sector of charge chg: n_val - chg)
+        strong_mo:    MO indices of the K strong orbitals (increasing; the same on both fragments, a number for K = 1,
+                      or a pair of lists, per fragment), sigma their overlaps
+        n_val:        active electrons of the neutral fragment (N of a sector of charge chg: n_val - chg), or a pair
+                      (per fragment)
+        target_mult:  the total multiplicity 2S + 1 of the product states (product_states with the same target_mult)
         s_nmax:       the highest weak order of the overlap (nmax ... 4, default nmax): the orders above nmax only enter
                       S (the metric of the leakage-metric ansatz and the overlap check, see run_xr), never H
     The weak dimer matrices are built only for the pairs of weak sectors the product states reach, one weak spin S_w at a
     time (combined with the bridge tables and released before the next one).
+    projected:    (default) the weak dimer matrices are never formed: every sector block is projected onto the product states as
+                  soon as it is evaluated (_ProjectionSink), so the memory has no (weak dimension)^2 term (dense: the
+                  S and H orders and the expansion V, e.g. Fe2+ 1.80 A K1, S_w 3: 64009^2, 32.8 GB per matrix)
     """
     def __init__(self, split, bases, weak_dens, ints, strong_mo, sigma, nmax, n_val, pair_slots=2.5, v_thresh=None,
-                 s_nmax=None):
-        self.split, self.bases, self.nmax, self.n_val = split, bases, nmax, n_val
+                 s_nmax=None, target_mult=1, projected=True):
+        self.split, self.bases, self.nmax = split, bases, nmax
+        self.n_val = [int(x) for x in np.broadcast_to(n_val, 2)]           # (per fragment)
+        self.S2 = target_mult - 1
         self.s_nmax = nmax if s_nmax is None else s_nmax
         if not nmax <= self.s_nmax <= 4:
             raise ValueError(f"s_nmax has to be in {nmax} ... 4 (the S expansion is implemented up to order 4), not {s_nmax}")
-        self.strong_mo = [int(x) for x in np.atleast_1d(strong_mo)]
-        self.K = len(self.strong_mo)
+        self.strong_mo = _per_fragment_mos(strong_mo)
+        self.K = len(self.strong_mo[0])
         self.tables = BridgeTables(sigma if self.K > 1 else float(np.atleast_1d(sigma)[0]), self.K)
         self.TB = self.tables.reduced(self.tables.TB)                       # {(bridge, bridge'): t}, on demand
         self.ints, self.ints_w, self.weak_dens = ints, weak_overlap_ints(ints, strong_mo), weak_dens
         self.n_states = [rho['n_states'] if rho is not None else None for rho in weak_dens]
         self.pair_slots = pair_slots        # (for a pair-compressed S, see get_leakage_metric_H, leakage_pair_slots)
         self.v_thresh = v_thresh            # factorized V of the order-2 bior terms (leakage_v_thresh[2]), None: complete V
+        # projected assembly (no dense weak-dimer matrices, see _ProjectionSink; the default); XR_BRIDGE_PROJECTED=0 / 1
+        # overrides it for every caller (e.g. the workflows without the option)
+        env = _os.environ.get("XR_BRIDGE_PROJECTED", "")
+        self.projected = {"0": False, "1": True}.get(env, projected)
     def components(self, f, sector, i):
         """[(strong configuration, S2_w, weak sector, coefficients over the weak basis of that sector)] of state i of a
         parent sector"""
@@ -173,37 +271,38 @@ class BridgeAssembly(object):
                     out.append((label, wsec[1] - 1, wsec, X[:, i] if r == 1.0 else r * X[:, i]))
         return out
     def _expansion(self, products):
-        """[(P, (S2_s, bridge state), (weak sector A, weak sector B), c, x_A, x_B)]: the product states in the recoupled
-        basis [[w_A w_B]^{S_w} [s_A s_B]^{S_s}]^0 (S_w = S_s)"""
-        out = []
+        """[(P, (2 S_w, bridge state (c_A, c_B, 2 S_s)), (weak sector A, weak sector B), c, x_A, x_B)]: the product
+        states in the recoupled basis [[w_A w_B]^{S_w} [s_A s_B]^{S_s}]^S (the singlet: S_w = S_s)"""
+        out, S2 = [], self.S2
         for P, (kA, iA, kB, iB) in enumerate(products):
             S2A, S2B = kA[1] - 1, kB[1] - 1
             for cA, S2wA, wsecA, xA in self.components(0, kA, iA):
                 for cB, S2wB, wsecB, xB in self.components(1, kB, iB):
                     sA, sB = spin2(cA), spin2(cB)
-                    sign = (-1) ** ((self.n_val - wsecA[0]) * occupation(cB))
+                    sign = (-1) ** ((self.n_val[0] - wsecA[0]) * occupation(cB))
                     for S2s in range(abs(sA - sB), sA + sB + 1, 2):
-                        if not abs(S2wA - S2wB) <= S2s <= S2wA + S2wB:          # singlet: S_w = S_s
-                            continue
-                        nj = ninej2(S2wA, sA, S2A, S2wB, sB, S2B, S2s, S2s, 0)
-                        if nj != 0.0:
-                            c = sign * np.sqrt((S2A + 1) * (S2B + 1)) * (S2s + 1) * nj
-                            out.append((P, (S2s, (cA, cB, S2s)), (wsecA, wsecB), c, xA, xB))
+                        for S2w in range(abs(S2wA - S2wB), S2wA + S2wB + 1, 2):
+                            if not abs(S2w - S2s) <= S2 <= S2w + S2s:
+                                continue
+                            nj = ninej2(S2wA, sA, S2A, S2wB, sB, S2B, S2w, S2s, S2)
+                            if nj != 0.0:
+                                c = sign * np.sqrt((S2A + 1) * (S2B + 1) * (S2w + 1) * (S2s + 1)) * nj
+                                out.append((P, (S2w, (cA, cB, S2s)), (wsecA, wsecB), c, xA, xB))
         return out
     def strong_table(self, n_core, n_act):
         """scalar bridge table of T_B X_b, X_b the terms of H with all indices on the strong orbitals (frozen core folded
         in, active_integrals), in the coupled bridge basis (on demand)"""
         M, V = active_integrals(self.ints, n_core, n_act)
         sp, frags, K = self.tables.space, ("A", "B"), self.K
-        s0 = n_act - K                                              # the strong orbitals are the last K active ones
+        s0 = [int(n) - K for n in np.broadcast_to(n_act, 2)]          # the strong orbitals are the last K active ones
         legs = [(f, i) for f in range(2) for i in range(K)]
         X = 0 * sp.eye()
         for (f1, i), (f2, j) in itertools.product(legs, repeat=2):
-            m = M[f1, f2][s0 + i, s0 + j]
+            m = M[f1, f2][s0[f1] + i, s0[f2] + j]
             if m != 0.0:
                 X = X + m * sum(sp.op(frags[f1], sg, "c", i) @ sp.op(frags[f2], sg, "a", j) for sg in (0, 1))
         for (fp, ip), (fq, iq), (fr, ir), (ft, it) in itertools.product(legs, repeat=4):
-            v = V[fp, fq, fr, ft][s0 + ip, s0 + iq, s0 + ir, s0 + it]
+            v = V[fp, fq, fr, ft][s0[fp] + ip, s0[fq] + iq, s0[fr] + ir, s0[ft] + it]
             if v != 0.0:
                 p, q, r, t = frags[fp], frags[fq], frags[fr], frags[ft]
                 X = X + 0.5 * v * sum(sp.op(p, s1, "c", ip) @ sp.op(q, s2, "c", iq) @ sp.op(t, s2, "a", it)
@@ -220,6 +319,7 @@ class BridgeAssembly(object):
                              "(hamiltonian=False)")
         if orders and orders[-1] > self.s_nmax:
             raise ValueError(f"weak orders above s_nmax = {self.s_nmax}: {orders}")
+        mon = _StageMonitor() if BRIDGE_MEMDEBUG else None
         expansion = self._expansion(products)
         n, t = len(products), timer()
         out = {"S": [np.zeros((n, n)) for _ in range(self.s_nmax + 1)]}
@@ -229,40 +329,218 @@ class BridgeAssembly(object):
             if n_core is not None:
                 out["H_strong"] = [np.zeros((n, n)) for _ in range(self.nmax + 1)]
                 strong_table = self.strong_table(n_core, n_act)
-        for S2w in sorted({key[0] for _, key, _, _, _, _ in expansion}):
-            part = [e for e in expansion if e[1][0] == S2w]
-            # the pairs of weak sectors reached (dimer-sector ordering of XR_term.dimer_matrix restricted to them)
-            pairs = sorted({e[2] for e in part})
-            offset, start = {}, 0
-            for wA, wB in pairs:
-                offset[wA, wB] = start
-                start += self.n_states[0][wA[0]][wA[1]] * self.n_states[1][wB[0]][wB[1]]
-            V = {}
-            for P, key, (wA, wB), c, xA, xB in part:
-                if key not in V:
-                    V[key] = np.zeros((start, n))
-                o = offset[wA, wB]
-                V[key][o:o + len(xA) * len(xB), P] += c * np.outer(xA, xB).ravel()
-            S_blocks = S_term_blocks(self.weak_dens, self.ints_w[0], t, t, S2w + 1)
-            weak = {"S": [XR_term.dimer_matrix(S_blocks, {0: D.S0[0]} if k == 0 else {2: D.S2[k]}, (0, 1), pairs, t, symmetric=True)
-                          if k in orders else None for k in range(self.s_nmax + 1)]}
-            if hamiltonian:
-                weak["H_weak"] = weak_hamiltonian_terms(self.weak_dens, pairs, self.ints_w[0], int_sets, S2w + 1, self.nmax,
-                                                        orders, self.pair_slots, self.v_thresh)
-            tables = {"S": self.TB, "H_weak": self.TB}
+        # (bridge_parallel: the loop in forked workers if XR_BRIDGE_WORKERS > 1, the transitions of the first
+        #  fragment in XR_term.dimer_matrix shared among them, their parts of out summed)
+        def body():
+            for S2w in sorted({key[0] for _, key, _, _, _, _ in expansion}):
+                part = [e for e in expansion if e[1][0] == S2w]
+                # the pairs of weak sectors reached (dimer-sector ordering of XR_term.dimer_matrix restricted to them)
+                pairs = sorted({e[2] for e in part})
+                offset, start = {}, 0
+                for wA, wB in pairs:
+                    offset[wA, wB] = start
+                    start += self.n_states[0][wA[0]][wA[1]] * self.n_states[1][wB[0]][wB[1]]
+                if mon:
+                    mon.stage(f"S2w {S2w}: setup, {len(pairs)} weak sector pairs, dimension {start}")
+                if self.projected:
+                    self._compute_projected(part, pairs, offset, out, orders, hamiltonian, n_core,
+                                            int_sets if hamiltonian else None, strong_table if hamiltonian and n_core is not None else None,
+                                            S2w, t, mon)
+                    continue
+                V = {}
+                for P, key, (wA, wB), c, xA, xB in part:
+                    if key not in V:
+                        V[key] = np.zeros((start, n))
+                    o = offset[wA, wB]
+                    V[key][o:o + len(xA) * len(xB), P] += c * np.outer(xA, xB).ravel()
+                if mon:
+                    mon.stage(f"S2w {S2w}: V, {len(V)} keys, {sum(v.nbytes for v in V.values()) / 1e9:.2f} GB")
+                S_blocks = S_term_blocks(self.weak_dens, self.ints_w[0], t, t, S2w + 1)
+                weak = {"S": []}
+                for k in range(self.s_nmax + 1):
+                    weak["S"].append(XR_term.dimer_matrix(S_blocks, {0: D.S0[0]} if k == 0 else {2: D.S2[k]}, (0, 1), pairs, t,
+                                                          symmetric=True) if k in orders else None)
+                    if DROP_BLOCK_RESULTS:
+                        S_blocks.drop_results()
+                if mon:
+                    mon.stage(f"S2w {S2w}: S terms")
+                if hamiltonian:
+                    weak["H_weak"] = weak_hamiltonian_terms(self.weak_dens, pairs, self.ints_w[0], int_sets, S2w + 1, self.nmax,
+                                                            orders, self.pair_slots, self.v_thresh, mon=mon)
+                if mon:
+                    mon.stage(f"S2w {S2w}: H_weak terms")
+                tables = {"S": self.TB, "H_weak": self.TB}
+                if hamiltonian and n_core is not None:
+                    weak["H_strong"], tables["H_strong"] = weak["S"], strong_table
+                for name, terms in weak.items():
+                    table = tables[name]
+                    for key2, V2 in V.items():
+                        MV = {k: terms[k] @ V2 for k in orders}
+                        for key1, V1 in V.items():
+                            tb = table.get((key1[1], key2[1]), 0.0)
+                            if tb != 0.0:
+                                for k in orders:
+                                    out[name][k] += tb * (V1.T @ MV[k])
+                weak = V = None
+                if mon:
+                    mon.stage(f"S2w {S2w}: products with V, released")
+            return out
+        import bridge_parallel
+        if bridge_parallel.workers() > 1:
+            bridge_parallel.set_costs("weak", self._unit_costs())
+        out = bridge_parallel.run(body, f"bridge weak terms{'' if hamiltonian else ' (S only)'}")
+        if mon:
+            mon.close()
+        return out
+
+
+    def _unit_costs(self):
+        """(bridge_parallel) the predicted cost of every transition of fragment A over the weak stage: the states of
+        the transition times the geometric mean of the CSF dimensions of its two sectors (Cu2+/water reduced 2.00 A
+        K1: correlation 0.83 with the measured totals over all dimer_matrix calls; the states alone 0.72)"""
+        rho = self.weak_dens[0]
+        prov = next((v.provider for v in rho.values() if hasattr(v, "provider")), None)
+        nb, nk = rho.get("n_states_bra", rho["n_states"]), rho["n_states"]
+        def csf(states, c, m):
+            try:
+                return len(states[c][m][0])
+            except (TypeError, KeyError, IndexError):
+                return 1
+        secs_b = [(c, m) for c in nb for m in nb[c] if nb[c][m]]
+        secs_k = [(c, m) for c in nk for m in nk[c] if nk[c][m]]
+        return {(b, k): nb[b[0]][b[1]] * nk[k[0]][k[1]] *
+                        np.sqrt(csf(prov.bra if prov else None, *b) * csf(prov.ket if prov else None, *k))
+                for b in secs_b for k in secs_k}
+
+    def _compute_projected(self, part, pairs, offset, out, orders, hamiltonian, n_core, int_sets, strong_table, S2w, t, mon):
+        """compute for one weak spin S2w without the dense weak-dimer matrices (projected): the expansion of the
+        product states per weak sector pair, and every sector block of S^(k) / H_w^(m) projected onto them as soon as
+        it is evaluated (_ProjectionSink)"""
+        n = out["S"][0].shape[0]
+        X = _PairExpansion(part, pairs, offset, self.n_states, n)
+        if BRIDGE_ANALYSIS:
+            X.analysis(S2w, pairs, self.n_states)
+        if mon:
+            mon.stage(f"S2w {S2w}: projected expansion, {len(X.keys)} keys, {X.nbytes / 1e9:.3f} GB")
+        S_blocks = S_term_blocks(self.weak_dens, self.ints_w[0], t, t, S2w + 1)
+        for k in range(self.s_nmax + 1):
+            if k not in orders:
+                continue
+            targets = [(out["S"][k], self.TB)]
             if hamiltonian and n_core is not None:
-                weak["H_strong"], tables["H_strong"] = weak["S"], strong_table
-            for name, terms in weak.items():
-                table = tables[name]
-                for key2, V2 in V.items():
-                    MV = {k: terms[k] @ V2 for k in orders}
-                    for key1, V1 in V.items():
+                targets.append((out["H_strong"][k], strong_table))    # (H_strong uses the weak S, see compute)
+            _kernel_context((S2w, f"S order {k}", "bridge weak"))
+            sink = _ProjectionSink(X, targets, f"S2w {S2w}, S order {k}")
+            XR_term.dimer_matrix(S_blocks, {0: D.S0[0]} if k == 0 else {2: D.S2[k]}, (0, 1), pairs, t, symmetric=True,
+                                 sink=sink)
+            sink.report()
+            if DROP_BLOCK_RESULTS:
+                S_blocks.drop_results()
+        if mon:
+            mon.stage(f"S2w {S2w}: S terms (projected)")
+        if hamiltonian:
+            weak_hamiltonian_terms(self.weak_dens, pairs, self.ints_w[0], int_sets, S2w + 1, self.nmax, orders,
+                                   self.pair_slots, self.v_thresh, mon=mon,
+                                   sinks=lambda m, label="": _ProjectionSink(X, [(out["H_weak"][m], self.TB)],
+                                                                             f"S2w {S2w}, {label}"))
+        _kernel_context((None, "outside the weak bridge", "other"))
+        try:
+            from hummr_dens import streamed
+            streamed.kernel_stats_report(f"after S2w {S2w}")
+        except ImportError:
+            pass
+        if mon:
+            mon.stage(f"S2w {S2w}: H_weak terms (projected), released")
+
+
+class _PairExpansion(object):
+    """the expansion of the product states of one weak spin over the weak dimer basis, per weak sector pair (the dense
+    V of compute restricted to its nonzero rows and columns): block[a][key] = (cols, X), X (dim_a x len(cols)) with
+    the rows of pair a (iA * nB + iB, the ordering of XR_term.dimer_matrix) and the product states cols"""
+    def __init__(self, part, pairs, offset, n_states, n):
+        acc = {}
+        for P, key, (wA, wB), c, xA, xB in part:
+            col = acc.setdefault(offset[wA, wB], {}).setdefault(key, {})
+            v = c * np.outer(xA, xB).ravel()
+            col[P] = col[P] + v if P in col else v
+        self.block, self.keys, self.nbytes = {}, set(), 0
+        for o, by_key in acc.items():
+            self.block[o] = {}
+            for key, col in by_key.items():
+                cols = np.array(sorted(col))
+                M = np.ascontiguousarray(np.stack([col[P] for P in cols], axis=1))
+                self.block[o][key] = (cols, M)
+                self.keys.add(key)
+                self.nbytes += M.nbytes
+        self.part = part if BRIDGE_ANALYSIS else None
+    def analysis(self, S2w, pairs, n_states):
+        """(XR_BRIDGE_ANALYSIS) per fragment and weak sector: its weak basis size, the number of distinct component
+        vectors x of the product states in it and their numerical rank; the summed sizes of the final contractions of
+        the weak-dimer blocks (sum over block pairs dim_a dim_b) against a fragment-level projection (sum over block
+        pairs of the product terms a x b)"""
+        vecs = [{}, {}]
+        terms = {}
+        for P, key, (wA, wB), c, xA, xB in self.part:
+            for f, (w, x) in enumerate(((wA, xA), (wB, xB))):
+                vecs[f].setdefault(w, {})[hash(np.round(x, 12).tobytes())] = x
+            terms[wA, wB] = terms.get((wA, wB), 0) + 1
+        print(f"BRIDGE ANALYSIS S2w {S2w}: {len(self.part)} product-state terms over {len(pairs)} weak sector pairs")
+        tot = [[0, 0, 0], [0, 0, 0]]
+        for f in range(2):
+            for w, d in sorted(vecs[f].items()):
+                V = np.array(list(d.values()))
+                s = np.linalg.svd(V, compute_uv=False) if V.size else np.zeros(0)
+                r = int((s > 1e-10 * s[0]).sum()) if s.size else 0
+                nw = n_states[f][w[0]][w[1]]
+                tot[f][0] += nw; tot[f][1] += len(d); tot[f][2] += r
+                print(f"   fragment {f} weak sector {w}: basis {nw}, distinct component vectors {len(d)}, rank {r}")
+            print(f"   fragment {f} total: basis {tot[f][0]}, component vectors {tot[f][1]}, rank {tot[f][2]}")
+        dims = [n_states[0][wA[0]][wA[1]] * n_states[1][wB[0]][wB[1]] for wA, wB in pairs]
+        n_terms = [terms.get(p, 0) for p in pairs]
+        dense = sum(dims) ** 2
+        proj = sum(n_terms) ** 2
+        print(f"   weak-dimer dimension {sum(dims)}, product-state terms {sum(n_terms)}: final-contraction size "
+              f"sum dim_a dim_b = {dense:.3e} vs fragment-level sum t_a t_b = {proj:.3e} (ratio {dense / max(proj, 1):.0f})")
+
+
+class _ProjectionSink(object):
+    """sink of XR_term.dimer_matrix: the sector block M (rows of pair a, columns of pair b) projected onto the product
+    states, out[cols1, cols2] += table[key1[1], key2[1]] X_a[key1]^T M X_b[key2] for every target (out, table)
+    (the dense compute: out += tb V1^T (M V2))"""
+    def __init__(self, X, targets, label=""):
+        self.X, self.targets, self.label = X, targets, label
+        self.stats = [] if BRIDGE_ANALYSIS else None    # per block: (evaluation s, largest projected contribution)
+        self.t_last = _time.perf_counter()
+    def __call__(self, Ibeg, Iend, Jbeg, Jend, M):
+        t_eval = _time.perf_counter() - self.t_last
+        bra, ket = self.X.block.get(Ibeg), self.X.block.get(Jbeg)
+        big = 0.0
+        if bra is not None and ket is not None:
+            for key2, (cols2, X2) in ket.items():
+                MX2 = None
+                for key1, (cols1, X1) in bra.items():
+                    for out, table in self.targets:
                         tb = table.get((key1[1], key2[1]), 0.0)
                         if tb != 0.0:
-                            for k in orders:
-                                out[name][k] += tb * (V1.T @ MV[k])
-            weak = V = None
-        return out
+                            if MX2 is None:
+                                MX2 = M @ X2
+                            add = tb * (X1.T @ MX2)
+                            out[np.ix_(cols1, cols2)] += add
+                            if self.stats is not None and add.size:
+                                big = max(big, float(np.abs(add).max()))
+        if self.stats is not None:
+            self.stats.append((t_eval, big))
+        self.t_last = _time.perf_counter()
+    def report(self):
+        if not self.stats:
+            return
+        t = np.array([a for a, _ in self.stats]); c = np.array([b for _, b in self.stats])
+        parts = []
+        for th in (1e-12, 1e-10, 1e-8, 1e-6):
+            m = c < th
+            parts.append(f"< {th:.0e}: {int(m.sum())} blocks / {t[m].sum():.1f} s")
+        print(f"BRIDGE SCREENING [{self.label}] {len(c)} blocks, {t.sum():.1f} s; largest projected contribution "
+              + "; ".join(parts), flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -284,11 +562,11 @@ import XR_term
 import diagram_lists as D
 from diagrams import ST_diagrams, SU_diagrams, SV_diagrams
 from precontract_pairs import precontract_S, V_factorized_blocks
-from get_ints import tens_wrap
+import XR_tensor
 
 
 def _plain(rule, ranges):
-    return wrap(dynamic_array(rule, ranges), [cached, lambda r: (lambda *idx: tens_wrap(r(*idx)))])
+    return wrap(dynamic_array(rule, ranges), [cached, lambda r: (lambda *idx: XR_tensor.init(r(*idx)))])
 
 
 def delta_integrals(ints, S_w):
@@ -319,17 +597,66 @@ EXTRA_DIAGRAMS = {"T": {2: ["s01s01t01"]},
                   "V": {1: ["s01v0011"], 2: ["s01s01v0001", "s01s01v0010", "s01s01v0111", "s01s01v1011", "s01s01v0011"]}}
 
 
+class _TermProfile(object):
+    """XR_DIAGRAM_PROFILE=1: per-diagram wall times of one dimer_matrix call (XR_term.DIAGRAM_PROFILE) and, for the
+    factorized V (v_thresh), the routes the V pre-contractions took and the kept ranks; XR_BRIDGE_CPROFILE=<prefix>
+    also writes a cProfile dump <prefix>_<term>.pstats of the terms matching XR_BRIDGE_CPROFILE_MATCH (default
+    "order 2, bior V")"""
+    def __init__(self, name, block):
+        self.name, self.block, self.on = name, block, XR_term.DIAGRAM_PROFILE is not None
+        self.cprof = None
+        if not self.on:
+            return
+        XR_term.DIAGRAM_PROFILE.clear()
+        general = block._supersys_info.contract_cache.general
+        if hasattr(general, "usage"):
+            general.usage.clear()
+        prefix = _os.environ.get("XR_BRIDGE_CPROFILE")
+        if prefix and _os.environ.get("XR_BRIDGE_CPROFILE_MATCH", "order 2, bior V") in name:
+            import cProfile
+            self.cprof, self.path = cProfile.Profile(), f"{prefix}_{_TermProfile.count}_{name.replace(' ', '_').replace(',', '')}.pstats"
+            _TermProfile.count += 1
+            self.cprof.enable()
+        self.t0 = _time.perf_counter()
+    count = 0
+    def report(self):
+        if not self.on:
+            return
+        wall = _time.perf_counter() - self.t0
+        if self.cprof is not None:
+            self.cprof.disable()
+            self.cprof.dump_stats(self.path)
+        prof = XR_term.DIAGRAM_PROFILE
+        look, acc = sum(v[1] for v in prof.values()), sum(v[2] for v in prof.values())
+        print(f"DIAGRAM PROFILE [{self.name}] wall {wall:.1f} s, diagram lookups {look:.1f} s, accumulation {acc:.1f} s")
+        for d, (n, tl, ta, nb) in sorted(prof.items(), key=lambda it: -it[1][1] - it[1][2]):
+            print(f"   {d:16s} {n:7d} calls  lookup {tl:9.1f} s  accum {ta:7.1f} s  largest block {nb / 1e6:9.2f} MB")
+        general = self.block._supersys_info.contract_cache.general
+        if hasattr(general, "usage"):
+            print(f"   factorized-V routes (route, own axes, V axes): {dict(general.usage)}")
+            ranks = {}
+            for (blocks, own), (kept, full) in general.ranks.items():
+                ranks.setdefault((len(own), len(blocks)), []).append(f"{kept}/{full}")
+            print(f"   kept/full ranks by (own axes, V axes): {ranks}")
+        if self.cprof is not None:
+            print(f"   cProfile dump: {self.path}")
+
+
 def weak_hamiltonian_terms(weak_dens, dimer_sectors, ints_w, int_sets, target_multiplicity, nmax, orders=None, pair_slots=2.5,
-                           v_thresh=None):
+                           v_thresh=None, mon=None, sinks=None):
     """[H_w^(m)] (m = 0 ... nmax, those not in orders None) of the weak dimer in the ordering of XR_term.dimer_matrix
     over dimer_sectors; ints_w: the weak overlap (weak_overlap_ints), in the pair basis if it has pair factors;
     v_thresh: the order-2 diagrams of the bior V terms with the factorized V (V_factorized_precontract), as
     leakage_v_thresh[2] in the normal XR (Be2 cc-pVTZ: their pre-contractions over all orbital pairs of the other
-    fragment, 1 GB per channel, are the peak memory of the bridge otherwise)"""
+    fragment, 1 GB per channel, are the peak memory of the bridge otherwise);
+    sinks: m -> sink of XR_term.dimer_matrix: the terms of order m are handed to it block by block instead of being
+    summed into matrices (projected assembly), the orders are then returned as None"""
     t = timer()
     orders = range(nmax + 1) if orders is None else orders
     S_w = ints_w.S
     cache = precontract_S(weak_dens, ints_w, t)
+    if mon:
+        mon.stage("  H_weak: precontract_S")
     kinds = (("T", ST_diagrams, D.ST1, D.ST2), ("U", SU_diagrams, D.SU1, D.SU2), ("V", SV_diagrams, D.SV1, D.SV2))
     blocks = {}
     for cls, Xs in int_sets.items():
@@ -357,8 +684,21 @@ def weak_hamiltonian_terms(weak_dens, dimer_sectors, ints_w, int_sets, target_mu
                 if (cls, name) in blocks:
                     terms = {1: X1[0], 2: X2[0]} if k == 0 else {2: X2[k] + EXTRA_DIAGRAMS[name].get(k, [])}
                     block = blocks.get((cls, name + "2"), blocks[cls, name]) if k == 2 else blocks[cls, name]
-                    H = H + XR_term.dimer_matrix(block, terms, (0, 1), dimer_sectors, t)
-        out.append(H)
+                    prof = _TermProfile(f"order {m}, {cls} {name}", block)
+                    if sinks is None:
+                        H = H + XR_term.dimer_matrix(block, terms, (0, 1), dimer_sectors, t)
+                    else:
+                        _kernel_context((target_multiplicity - 1, f"order {m}, {cls} {name}", "bridge weak"))
+                        sink = sinks(m, f"order {m}, {cls} {name}")
+                        XR_term.dimer_matrix(block, terms, (0, 1), dimer_sectors, t, sink=sink)
+                        sink.report()
+                    prof.report()
+                    if DROP_BLOCK_RESULTS:
+                        block.drop_results()    # (no diagram of a block recurs in another order, see drop_results)
+                    if mon:
+                        mon.stage(f"  H_weak: order {m}, {cls} {name}{'2' if block is blocks.get((cls, name + '2')) else ''}, "
+                                  f"{sum(len(v) for v in terms.values())} diagrams")
+        out.append(H if sinks is None else None)
     return out
 
 
@@ -466,6 +806,8 @@ class GluedAssembly(object):
     def __init__(self, splitter, split, bases, states, build_rect, ints, strong_mo, sigma, nmax, n_val):
         self.splitter, self.bases, self.states, self.nmax, self.n_val = splitter, bases, states, nmax, n_val
         self.helper = BridgeAssembly(split, bases, [None, None], ints, strong_mo, sigma, nmax, n_val)
+        if np.ndim(n_val) != 0 or np.ndim(strong_mo) > 1:
+            raise NotImplementedError("the glued bridge (option A) is implemented for identical fragments")
         if self.helper.K != 1:
             raise NotImplementedError("the glued bridge (option A) is implemented for one strong pair")
         self.build_rect, self.ints = build_rect, ints

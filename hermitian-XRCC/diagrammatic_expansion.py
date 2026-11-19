@@ -29,8 +29,13 @@ def _build_block(diagram_term, permutation, bra_det, ket_det, label):
     if frag_order==0:
         result = diagram_term()
     else:
-        if diagram_term() is None:
-            return diagram_term()
+        # (a diagram without any allowed spin coupling evaluates to None; build_diagram marks that up front, so the
+        #  term is not evaluated twice, once only to test for None: it was, 2x the work of every weak bridge diagram)
+        empty = getattr(diagram_term, "empty", None)
+        if empty is True:
+            return None
+        if empty is None and diagram_term() is None:
+            return None
         reorder = [m for m in permutation] + [frag_order+m for m in permutation]
         if bra_det and not ket_det:
             if label == "u100":  # something needs to be done about this special diagram...e.g. evaluate it as a H1 term and add it to H2 later <- Code should be designed from the outside inward
@@ -247,6 +252,14 @@ class blocks(object):
         for cache in (self._supersys_info.contract_cache.rho_S, self._supersys_info.contract_cache.general):
             if hasattr(cache, "release"):
                 cache.release(fragment, transition)
+    def drop_results(self):
+        """
+        forgets the evaluated (memoized) diagram blocks of all subsystems, charges and multiplicities (the pre-contracted
+        intermediates stay in their caches); for callers that evaluate each diagram only once per sector block (e.g.
+        bridge_assembly.weak_hamiltonian_terms: otherwise all dense sector blocks of all its terms stay alive until the
+        blocks object is released, 24 GB of the 33 GB peak of the Cu2+ K1 bridge at 2.50 A)
+        """
+        self._items = {}
     def __getitem__(self, subsystem):
         if subsystem is None:  subsystem = tuple()        # just to make top-level syntax prettier
         subsystem = tuple(subsystem)                      # dict index must be hashable

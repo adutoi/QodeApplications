@@ -18,29 +18,19 @@
 
 #from   get_ints import get_ints
 from   get_xr_result import get_xr_H#, get_xr_states
-from qode.math.tensornet import backend_contract_path#, raw, tl_tensor
 #import qode.util
 from qode.util import timer, sort_eigen
 from state_gradients import state_gradients, get_slices#, get_adapted_overlaps
 from state_screening import state_screening, orthogonalize, conf_decoder, is_singlet
 
-#import torch
 import numpy as np
-import tensorly as tl
 #import pickle
 import scipy as sp
-
-#torch.set_num_threads(4)
-#tl.set_backend("pytorch")
-#tl.set_backend("numpy")
 
 #from   build_fci_states import get_fci_states
 import densities
 
-tl.plugins.use_opt_einsum()
-backend_contract_path(True)
 
-#class empty(object):  pass
 
 def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs, frozen_orbs, additional_states,
                     conv_thresh=1e-6, dens_filter_thresh=1e-7, begin_from_state_prep=False, grad_level="herm", target_state=0,
@@ -505,29 +495,7 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
             state_coeffs_optimized[frag][chg] = dens_builder_stuff[frag][0][chg].coeffs.copy()
             state_tracker[frag][chg] += max_add
         dens[frag] = densities.build_tensors(*dens_builder_stuff[frag][:-1], options=density_options, n_threads=n_threads)
-        from qode.math.tensornet import raw
-        #print(raw(dens[0]["ca"][(0,0)])[0, 0, 1:9, 1:9])
-        print(raw(dens[0]["a"][(1,0)])[0, 0, :])
-        print(raw(dens[0]["a"][(1,0)])[1, 0, :])
-        print(raw(dens[0]["a"][(1,0)])[2, 0, :])
-        #print(np.linalg.norm(raw(dens[0]["ca"][(0,0)])[0, 0, :, :]))
-        #caa_00 = raw(dens[0]["caa"][(1,0)])[0, 0, :, :, :]
-        #print(np.linalg.norm(ccaa_00))
-        #print(np.linalg.norm(ccaa_00[[0,9], [0,9], [0,9], [0,9]]))
-        #print(np.linalg.norm(ccaa_00[1:9, 1:9, 1:9, 1:9]))
-        #print(np.linalg.norm(ccaa_00[10:18, 1:9, 10:18, 1:9]))
-        #print(np.linalg.norm(ccaa_00[1:9, 10:18, 10:18, 1:9]))
-        #sh = caa_00.shape
-        #for i in range(sh[0]):
-        #    for j in range(sh[1]):
-        #        for k in range(sh[2]):
-        #            val = caa_00[i,j,k]
-        #            if abs(val) > 0.1:
-        #                print(i,j,k,val)
-        #print(raw(dens[0]["ccaa"][(0,0)])[0, 0, 0:2, 0:2, 0:2, 0:2])
-        #tmp_ccaa = raw(dens[0]["ccaa"][(0,0)])[0, 0]
-        #idx = [0, 9]
-        #print(tmp_ccaa[np.ix_(idx, idx, idx, idx)])
+        #print(raw(dens[0]["ca"][(0,0)])[0, 0, :, :])
         #raise ValueError("stop here")
         return state_coeffs_optimized, dens_builder_stuff, dens
     

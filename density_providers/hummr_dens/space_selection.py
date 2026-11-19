@@ -123,12 +123,13 @@ def run_selection(blocks, name, scratch_dir, hummr_exe):
         raise RuntimeError(f"hummr selection run {name} failed, see {scratch_dir / (name + '.out')}")
     return set(cfgs_file.read_text().split())
 
-def selection_runs(sector, environments, field_strength, include_fields=True):
+def selection_runs(sector, environments, field_strength, include_fields=True, field_axes="xyz", field_signs=(+1, -1)):
     """
     the independent runs of one sector (charge, mult): [(name, point charges [(q, (x, y, z))] or None, field or None)]
     environments: one environment per position of the (unique) fragment, each a list of neighbouring fragments
                   {"atoms": [(element, (x, y, z)), ...], "partial_charges": [q per atom] or None} with the
                   coordinates in Angstrom in the frame of the hummr input of the fragment
+    field_axes, field_signs: the field runs (see select_spaces)
     """
     charge, mult = sector
     runs = [("bare", None, None)]
@@ -145,14 +146,16 @@ def selection_runs(sector, environments, field_strength, include_fields=True):
             if charges:
                 runs.append((f"pc_e{ienv}", charges, None))
     for axis, label in enumerate("xyz" if include_fields else ""):
-        for sign, sign_label in ((+1, "p"), (-1, "m")):
+        if label not in field_axes:
+            continue
+        for sign, sign_label in [(s, "p" if s > 0 else "m") for s in field_signs]:
             field = [0.0, 0.0, 0.0]
             field[axis] = sign * field_strength
             runs.append((f"field_{label}{sign_label}", None, field))
     return [(f"c{charge}_m{mult}_{name}", charges, field) for name, charges, field in runs]
 
 def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_strength=1e-3, scratch_dir="selection",
-                  hummr_exe=None, hci_options=None, include_fields=True):
+                  hummr_exe=None, hci_options=None, include_fields=True, field_axes="xyz", field_signs=(+1, -1)):
     """
     Union of the independent HCI selections (see module docstring) for every sector of one (unique) fragment.
     input_file:     hummr input of the fragment (orbital guess, basis, frozen core/active space as for XR)
@@ -162,6 +165,11 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
     environments:   see selection_runs
     field_strength: F in a.u. (weak-response regime, large enough to change the selection at epsilon)
     include_fields: False skips the six field selections (e.g. environments=[] and False: bare selection only)
+    field_axes, field_signs: the field runs done (default all six).  Fewer select the same space where symmetry
+                    makes runs redundant, e.g. planar fragments in the xy plane with a pi-only active space: a field
+                    along z has no matrix elements within the active space (field_axes="xy"); a centrosymmetric
+                    fragment: -F gives the CFGs of +F (field_signs=(+1,)).  (Naphthalene and anthracene, eps 1e-4: the
+                    -x, -y, +z and -z runs add no CFG in any sector.)
     Returns {charge: {mult: set of CFGs}} and writes the unions to <scratch_dir>/union_c<charge>_m<mult>.cfgs
     (to be read with HCICFGsFname).
     """
@@ -173,7 +181,8 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
     for charge, mults in sectors.items():
         for mult in mults:
             union = set()
-            for name, charges, field in selection_runs((charge, mult), environments, field_strength, include_fields):
+            for name, charges, field in selection_runs((charge, mult), environments, field_strength, include_fields,
+                                                       field_axes, field_signs):
                 point_charge_file = None
                 if charges is not None:
                     point_charge_file = f"{name}.pc"

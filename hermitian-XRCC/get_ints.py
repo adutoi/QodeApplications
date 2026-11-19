@@ -16,30 +16,26 @@
 #    along with QodeApplications.  If not, see <http://www.gnu.org/licenses/>.
 #
 import numpy
-import tensorly
 from qode.util               import struct
 from qode.util.PyC           import Double
 from qode.util.dynamic_array import dynamic_array, wrap, cached
 from qode.math               import precise_numpy_inverse, linear_inner_product_space, iterative_biorthog, biorthog_iteration, svd_decomposition
-from qode.math.tensornet     import tl_tensor
 from qode.atoms.integrals.fragments import AO_integrals, fragMO_integrals, bra_transformed, ket_transformed, spin_orb_integrals, Nuc_repulsion, as_raw_mat, as_frag_blocked_mat, zeros2, Id, mat_as_rows, mat_as_columns, space_traits, add, subtract, mat_mul
+import XR_tensor
 
 
 
-def tens_wrap(tensor):
-    return tl_tensor.init(tensorly.tensor(tensor, dtype=Double.tensorly))
-
-def tensorly_wrapper(timings):
+def tensor_wrapper(timings):
     def wrapper(rule):
         def wrap_it(*indices):
             timings.start()
-            Z = svd_decomposition(rule(*indices), [0,1], wrapper=tens_wrap)
+            Z = svd_decomposition(rule(*indices), [0,1], wrapper=XR_tensor.init)
             timings.record("1e integrals SVD")
             return Z
         return wrap_it
     return wrapper
 
-def tensorly_wrapper2(timings):
+def tensor_wrapper2(timings):
     def wrapper(rule):
         def wrap_it(*indices):
             print(indices)
@@ -48,9 +44,9 @@ def tensorly_wrapper2(timings):
                 free_indices[m] += [i]
             timings.start()
             if False and len(free_indices[0])>0 and len(free_indices[1])>0:
-                Z = svd_decomposition(rule(*indices), free_indices[0], free_indices[1], wrapper=tens_wrap)
+                Z = svd_decomposition(rule(*indices), free_indices[0], free_indices[1], wrapper=XR_tensor.init)
             else:
-                Z = svd_decomposition(rule(*indices), [0,1,2,3], wrapper=tens_wrap)
+                Z = svd_decomposition(rule(*indices), [0,1,2,3], wrapper=XR_tensor.init)
             timings.record("2e integrals SVD")
             return Z
         return wrap_it
@@ -131,7 +127,7 @@ def pair_compressed(S, factors):
 
 def factorized_wrapper(factors, timings):
     """
-    as tensorly_wrapper for the compressed S (pair_compressed), but the inter-fragment blocks are given as the rank-K
+    as tensor_wrapper for the compressed S (pair_compressed), but the inter-fragment blocks are given as the rank-K
     products of their pair factors (as qode.math.svd_decomposition does), so that the contractions of the diagrams
     with explicit S factors run over the K pairs instead of the orbitals (ordered by the tensornet heuristic)
     """
@@ -139,10 +135,10 @@ def factorized_wrapper(factors, timings):
         def wrap_it(i, j):
             timings.start()
             if i == j:
-                Z = tens_wrap(rule(i, j))
+                Z = XR_tensor.init(rule(i, j))
             else:
                 L, R = factors[i, j]
-                Z = tens_wrap(numpy.ascontiguousarray(L.T))("k", 0) @ tens_wrap(numpy.ascontiguousarray(R.T))("k", 1)
+                Z = XR_tensor.init(numpy.ascontiguousarray(L.T))("k", 0) @ XR_tensor.init(numpy.ascontiguousarray(R.T))("k", 1)
             timings.record("1e integrals SVD")
             return Z
         return wrap_it
@@ -215,14 +211,28 @@ def direct_CoreProj(fragments, S, orthonormalize_valence=True, orthonormalize_co
         evals, evecs = numpy.linalg.eigh(Scc)
         Right[numpy.ix_(core, core)] = (evecs / numpy.sqrt(evals)) @ evecs.T
 
-    # Loewdin orthonormalization of the projected valence orbitals within each fragment
+    # Loewdin orthonormalization of the projected valence orbitals within each fragment, separately for the active
+    # orbitals (active_orbitals) and the remaining (virtual) ones: after the projection active and virtual orbitals
+    # of a fragment overlap (second order in the core overlap with the other fragment), and a joint Loewdin step
+    # would mix virtual character into the active orbitals, i.e. rotate the active space away from the span of the
+    # projected active orbitals (the one of the fragment states and of the supersystem reference).  With a frozen
+    # Cu 3s3p semicore (Cu+-OH2, cc-pVDZ, 1.9 A) the active space was rotated by sin = 1.3e-2, which lowered XR by
+    # 0.49 mEh below FCI.  The active orbitals are therefore Loewdin orthonormalized among themselves, the virtual ones
+    # are then projected against them (Gram-Schmidt order active -> virtual) and Loewdin orthonormalized; with all
+    # non-core orbitals active this is the previous joint orthonormalization.
     if orthonormalize_valence:
-        S_proj = Right.T @ S @ Right
+        def loewdin_cols(cols):
+            S_proj = Right[:, cols].T @ S @ Right[:, cols]
+            evals, evecs = numpy.linalg.eigh(S_proj)
+            Right[:, cols] = Right[:, cols] @ (evecs / numpy.sqrt(evals)) @ evecs.T
         offset = 0
         for frag in fragments:
-            valence = [offset + i for i in range(frag.basis.n_spatial_orb) if i not in frag.basis.core]
-            evals, evecs = numpy.linalg.eigh(S_proj[numpy.ix_(valence, valence)])
-            Right[:, valence] = Right[:, valence] @ (evecs / numpy.sqrt(evals)) @ evecs.T
+            active = [offset + i for i in active_orbitals(frag)]
+            rest = [offset + i for i in range(frag.basis.n_spatial_orb) if i not in frag.basis.core and offset + i not in active]
+            loewdin_cols(active)
+            if rest:
+                Right[:, rest] -= Right[:, active] @ (Right[:, active].T @ S @ Right[:, rest])
+                loewdin_cols(rest)
             offset += frag.basis.n_spatial_orb
 
     # Move back to the fragment-blocked representation
@@ -407,7 +417,7 @@ def projected_overlap(fragments, timings, backend="lible", orthonormalize_valenc
     FragMO_ints = fragMO_integrals(AO_ints, [frag.basis.MOcoeffs for frag in fragments], cache=True)
     Left, Right = direct_CoreProj(fragments, FragMO_ints.S, orthonormalize_valence)
     FragMO_ints = ket_transformed(Right, bra_transformed(Left, FragMO_ints, cache=True), cache=True)
-    return (struct(S=wrap(FragMO_ints.S, [cached, tensorly_wrapper(timings)])),)
+    return (struct(S=wrap(FragMO_ints.S, [cached, tensor_wrapper(timings)])),)
 
 def get_ints(fragments, project_core=True, timings=None, spin_ints=True, backend="psi4", antisymmetrize=True,
              orthonormalize_valence=True, pair_thresh=None, fold_core=False, integrals="exact", aux_basis=None,
@@ -471,47 +481,47 @@ def get_ints(fragments, project_core=True, timings=None, spin_ints=True, backend
                            V_half=dynamic_array([cached, electron_swap_symmetrized(BiFragMO_ints.V_half)], BiFragMO_ints.V.ranges))
 
     if spin_ints:
-        #-#-# FragMO_spin_ints   = spin_orb_integrals(  FragMO_ints, rule_wrappers=[tensorly_wrapper], cache=True)     # no need to cache? because each block only called once by contraction code
-        #-#-# BiFragMO_spin_ints = spin_orb_integrals(BiFragMO_ints, rule_wrappers=[tensorly_wrapper], cache=True)     # no need to cache? because each block only called once by contraction code
+        #-#-# FragMO_spin_ints   = spin_orb_integrals(  FragMO_ints, rule_wrappers=[tensor_wrapper], cache=True)     # no need to cache? because each block only called once by contraction code
+        #-#-# BiFragMO_spin_ints = spin_orb_integrals(BiFragMO_ints, rule_wrappers=[tensor_wrapper], cache=True)     # no need to cache? because each block only called once by contraction code
         FragMO_spin_ints_raw   = spin_orb_integrals(  FragMO_ints, "blocked", antisymmetrize=antisymmetrize)     # no need to cache? because each block only called once by contraction code
         BiFragMO_spin_ints_raw = spin_orb_integrals(BiFragMO_ints, "blocked", antisymmetrize=antisymmetrize)     # no need to cache? because each block only called once by contraction code
         FragMO_spin_ints = struct(
-            S = wrap(FragMO_spin_ints_raw.S,   [cached, tensorly_wrapper(timings)]),
-            T = wrap(FragMO_spin_ints_raw.T,   [cached, tensorly_wrapper(timings)]),
-            U = wrap(FragMO_spin_ints_raw.U,   [cached, tensorly_wrapper(timings)]),
-            V = wrap(FragMO_spin_ints_raw.V,   [cached, tensorly_wrapper2(timings)])
+            S = wrap(FragMO_spin_ints_raw.S,   [cached, tensor_wrapper(timings)]),
+            T = wrap(FragMO_spin_ints_raw.T,   [cached, tensor_wrapper(timings)]),
+            U = wrap(FragMO_spin_ints_raw.U,   [cached, tensor_wrapper(timings)]),
+            V = wrap(FragMO_spin_ints_raw.V,   [cached, tensor_wrapper2(timings)])
         )
         BiFragMO_spin_ints = struct(
-            S      = wrap(BiFragMO_spin_ints_raw.S, [cached, tensorly_wrapper(timings)]),
-            T      = wrap(BiFragMO_spin_ints_raw.T, [cached, tensorly_wrapper(timings)]),
-            U      = wrap(BiFragMO_spin_ints_raw.U, [cached, tensorly_wrapper(timings)]),
-            V      = wrap(BiFragMO_spin_ints_raw.V, [cached, tensorly_wrapper2(timings)]),
-            V_half = wrap(BiFragMO_spin_ints_raw.V_half, [cached, tensorly_wrapper2(timings)]),
-            V_diff = dynamic_array([cached, tensorly_wrapper2(timings), tens_diff(BiFragMO_spin_ints_raw.V_half, BiFragMO_spin_ints_raw.V, 1 if antisymmetrize else V_HALF_FACTOR_PLAIN)], BiFragMO_spin_ints_raw.V.ranges),
-            #V_half1 = wrap(BiFragMO_spin_ints_raw.V_half1, [cached, tensorly_wrapper2(timings)]),
-            #V_half2 = wrap(BiFragMO_spin_ints_raw.V_half2, [cached, tensorly_wrapper2(timings)])
+            S      = wrap(BiFragMO_spin_ints_raw.S, [cached, tensor_wrapper(timings)]),
+            T      = wrap(BiFragMO_spin_ints_raw.T, [cached, tensor_wrapper(timings)]),
+            U      = wrap(BiFragMO_spin_ints_raw.U, [cached, tensor_wrapper(timings)]),
+            V      = wrap(BiFragMO_spin_ints_raw.V, [cached, tensor_wrapper2(timings)]),
+            V_half = wrap(BiFragMO_spin_ints_raw.V_half, [cached, tensor_wrapper2(timings)]),
+            V_diff = dynamic_array([cached, tensor_wrapper2(timings), tens_diff(BiFragMO_spin_ints_raw.V_half, BiFragMO_spin_ints_raw.V, 1 if antisymmetrize else V_HALF_FACTOR_PLAIN)], BiFragMO_spin_ints_raw.V.ranges),
+            #V_half1 = wrap(BiFragMO_spin_ints_raw.V_half1, [cached, tensor_wrapper2(timings)]),
+            #V_half2 = wrap(BiFragMO_spin_ints_raw.V_half2, [cached, tensor_wrapper2(timings)])
         )
 
         return FragMO_spin_ints, BiFragMO_spin_ints, nuc
     else:
         FragMO_ints_wrapped = struct(
-            S = wrap(FragMO_ints.S,   [cached, tensorly_wrapper(timings)]),
-            T = wrap(FragMO_ints.T,   [cached, tensorly_wrapper(timings)]),
-            U = wrap(FragMO_ints.U,   [cached, tensorly_wrapper(timings)]),
-            V = wrap(FragMO_ints.V,   [cached, tensorly_wrapper2(timings)])
+            S = wrap(FragMO_ints.S,   [cached, tensor_wrapper(timings)]),
+            T = wrap(FragMO_ints.T,   [cached, tensor_wrapper(timings)]),
+            U = wrap(FragMO_ints.U,   [cached, tensor_wrapper(timings)]),
+            V = wrap(FragMO_ints.V,   [cached, tensor_wrapper2(timings)])
         )
         if pair_thresh is not None:
             FragMO_ints_wrapped.S = wrap(FragMO_ints.S, [cached, factorized_wrapper(S_factors, timings)])
             FragMO_ints_wrapped.S_factors = S_factors
         BiFragMO_ints_wrapped = struct(
-            S      = wrap(BiFragMO_ints.S, [cached, tensorly_wrapper(timings)]),
-            T      = wrap(BiFragMO_ints.T, [cached, tensorly_wrapper(timings)]),
-            U      = wrap(BiFragMO_ints.U, [cached, tensorly_wrapper(timings)]),
-            V      = wrap(BiFragMO_ints.V, [cached, tensorly_wrapper2(timings)]),  # eri without antisymmetry
-            #V = dynamic_array([cached, tensorly_wrapper2(timings), _spinAnti4_rule(BiFragMO_ints.V)], ranges=BiFragMO_ints.V.ranges),  # antisymmetrized eri
-            V_half = wrap(BiFragMO_ints.V_half, [cached, tensorly_wrapper2(timings)]),  # without antisymmetry, but electron-swap symmetric
-            #V_half = dynamic_array([cached, tensorly_wrapper2(timings), _spinAnti4half_rule(BiFragMO_ints.V_half)], ranges=BiFragMO_ints.V.ranges),  # antisymmetrized
-            V_diff = dynamic_array([cached, tensorly_wrapper2(timings), tens_diff(BiFragMO_ints.V_half, BiFragMO_ints.V, V_HALF_FACTOR_PLAIN)], BiFragMO_ints.V.ranges)  # without antisymmetry
-            #V_diff = dynamic_array([cached, tensorly_wrapper2(timings), tens_diff(_spinAnti4half_rule(BiFragMO_ints.V_half), _spinAnti4_rule(BiFragMO_ints.V))], BiFragMO_ints.V.ranges)  # antisymmetrized
+            S      = wrap(BiFragMO_ints.S, [cached, tensor_wrapper(timings)]),
+            T      = wrap(BiFragMO_ints.T, [cached, tensor_wrapper(timings)]),
+            U      = wrap(BiFragMO_ints.U, [cached, tensor_wrapper(timings)]),
+            V      = wrap(BiFragMO_ints.V, [cached, tensor_wrapper2(timings)]),  # eri without antisymmetry
+            #V = dynamic_array([cached, tensor_wrapper2(timings), _spinAnti4_rule(BiFragMO_ints.V)], ranges=BiFragMO_ints.V.ranges),  # antisymmetrized eri
+            V_half = wrap(BiFragMO_ints.V_half, [cached, tensor_wrapper2(timings)]),  # without antisymmetry, but electron-swap symmetric
+            #V_half = dynamic_array([cached, tensor_wrapper2(timings), _spinAnti4half_rule(BiFragMO_ints.V_half)], ranges=BiFragMO_ints.V.ranges),  # antisymmetrized
+            V_diff = dynamic_array([cached, tensor_wrapper2(timings), tens_diff(BiFragMO_ints.V_half, BiFragMO_ints.V, V_HALF_FACTOR_PLAIN)], BiFragMO_ints.V.ranges)  # without antisymmetry
+            #V_diff = dynamic_array([cached, tensor_wrapper2(timings), tens_diff(_spinAnti4half_rule(BiFragMO_ints.V_half), _spinAnti4_rule(BiFragMO_ints.V))], BiFragMO_ints.V.ranges)  # antisymmetrized
         )
         return FragMO_ints_wrapped, BiFragMO_ints_wrapped, nuc

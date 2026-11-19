@@ -34,7 +34,7 @@ from collections.abc import Mapping
 from qode.util               import timer
 from qode.util.dynamic_array import dynamic_array, wrap, cached
 from qode.math.tensornet     import tl_tensor, evaluate
-from get_ints                import tensorly_wrapper
+from get_ints                import tensor_wrapper
 from hummr_dens.streamed     import StreamedDensityType, contract_labelled
 
 def _is_type(key):
@@ -136,6 +136,6 @@ def pair_basis_S(densities, symm_ints):
         if i == j:
             raise ValueError("pair basis: the S diagrams contain no fragment-diagonal overlap")
         return identity
-    S = wrap(dynamic_array(block, symm_ints.S.ranges), [cached, tensorly_wrapper(timer())])
+    S = wrap(dynamic_array(block, symm_ints.S.ranges), [cached, tensor_wrapper(timer())])
     dens = pair_basis_densities(densities, [L, R])
     return dens, S

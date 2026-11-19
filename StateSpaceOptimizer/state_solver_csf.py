@@ -36,16 +36,116 @@
 # fragment is enlarged by the gradients of its states (and, if a pool is given, the state space of the other
 # fragment by states from the pool), followed by the same diagonalization and compression.
 
-from get_xr_result_spin_adapt import get_xr_H, get_xr_states_from_H, local_sectors, drop_empty_sectors, product_basis_mask, \
+from get_xr_result_spin_adapt import memory_report, get_xr_H, get_xr_states_from_H, local_sectors, drop_empty_sectors, product_basis_mask, \
                                      multiplicities_couple
 from state_gradients_csf import state_gradients
 from state_screening import orthogonalize
 from qode.util import struct, timer
 import excitonic
 
+import os
+import time
 import pickle
 import numpy as np
 import scipy as sp
+
+# davidson_compress: the eigenpairs of a sector's reduced density matrix rho = X X^T from the thin SVD of X if X has at
+# most this many columns per row (exact), otherwise from the accumulated rho (the largest eigenpairs only)
+COMPRESS_SVD_MAX_RATIO = 0.5
+# XR_COMPRESS=dense: the former route (the complete eigendecomposition of the dense rho of every sector)
+COMPRESS_DENSE = os.environ.get("XR_COMPRESS", "") == "dense"
+# Davidson sweeps: the densities of the fragment that was not changed by the previous step are reused (before: both
+# fragments rebuilt at every step, ~40-130 s per fragment for anthracene); XR_REUSE_DENS=0 switches it off
+REUSE_DENS = os.environ.get("XR_REUSE_DENS", "1") == "1"
+# XR_MEMDEBUG=1: a breakdown of the memory held at the end of every Davidson sweep step (H^eff tensors, density
+# caches, hummr engines, tracemalloc of the Python/numpy allocations by source line)
+MEMDEBUG = os.environ.get("XR_MEMDEBUG", "") == "1"
+DAV_MEMMAP = os.environ.get("XR_DAV_MEMMAP") or None    # see davidson
+if MEMDEBUG:
+    import tracemalloc
+    tracemalloc.start(1)
+
+
+def _memdebug(stage, emb, extra):
+    GB = 1e9
+    nbytes = lambda a: getattr(a, "nbytes", 0)
+    d = sum(nbytes(T) for T in emb.dimer.values())
+    m = sum(nbytes(T) for T in emb.monomer.values())
+    big = sorted(((nbytes(T), k) for k, T in emb.dimer.items()), key=lambda t: -t[0])[:5]
+    print(f"MEMDEBUG [{stage}] emb: {len(emb.dimer)} dimer tensors {d / GB:.2f} GB, {len(emb.monomer)} monomer "
+          f"{m / GB:.3f} GB, diagonal {nbytes(getattr(emb, '_diagonal', None)) / GB:.2f} GB, dim_a {emb.dim_a}, "
+          f"dim_b {emb.dim_b}; largest dimer tensors {[(round(b / GB, 3), k[0][0], k[1], k[2], k[3]) for b, k in big]}")
+    for name, obj in extra.items():
+        print(f"MEMDEBUG [{stage}] {name}: {obj / GB:.2f} GB")
+    try:
+        from hummr_dens.streamed import INSTANCES
+        seen = set()
+        for p in list(INSTANCES):
+            eng = p.fragment._engine
+            line = f"provider {id(p) % 10000}: cache {p.cache_bytes() / GB:.2f} GB"
+            if id(eng) not in seen and hasattr(eng, "memory_info"):
+                seen.add(id(eng))
+                info = eng.memory_info()
+                line += f", engine {id(eng) % 10000}: " + ", ".join(
+                    f"{k} {v / GB:.2f} GB" if k not in ("engines", "intermediate_spaces", "intermediate_cfgs", "sparse_blocks", "sparse_sides")
+                    else f"{k} {int(v)}" for k, v in info.items())
+            print(f"MEMDEBUG [{stage}] {line}")
+    except Exception as e:
+        print(f"MEMDEBUG [{stage}] providers: {e!r}")
+    import gc, ctypes
+    gc.collect()
+    ext, n_ext, owned = 0, 0, 0
+    for o in gc.get_objects():
+        if isinstance(o, np.ndarray):
+            base = o
+            while isinstance(getattr(base, "base", None), np.ndarray):
+                base = base.base
+            if base.base is not None and not isinstance(base.base, (bytes, bytearray, memoryview)):
+                ext += o.nbytes; n_ext += 1
+            elif o.base is None:
+                owned += o.nbytes
+        elif isinstance(o, (list, tuple)) and len(o) and isinstance(o[0], np.ndarray):
+            pass
+    print(f"MEMDEBUG [{stage}] gc-tracked arrays: own data {owned / GB:.2f} GB, C++/foreign buffers {ext / GB:.2f} GB "
+          f"({n_ext} arrays)")
+    try:
+        from get_xr_result_spin_adapt import _mallinfo2
+        libc = ctypes.CDLL("libc.so.6"); libc.mallinfo2.restype = _mallinfo2
+        heap = lambda: libc.mallinfo2().uordblks / GB
+        from hummr_dens.streamed import INSTANCES
+        engines = {id(p.fragment._engine): p.fragment._engine for p in list(INSTANCES)}
+        h0 = heap()
+        if os.environ.get("XR_MEMDEBUG_DROP", "") != "1":    # (dropping all cached engines alters the run)
+            raise RuntimeError(f"heap in use {h0:.2f} GB (engine drop test off, XR_MEMDEBUG_DROP=1)")
+        for eng in engines.values():
+            eng.set_density_cache_limit(0)
+        h1 = heap()
+        for p in list(INSTANCES):
+            if p.memory_budget is not None:
+                p.fragment._engine.set_density_cache_limit(int(p.memory_budget))
+        print(f"MEMDEBUG [{stage}] heap in use {h0:.2f} GB, after dropping all cached engines {h1:.2f} GB")
+    except Exception as e:
+        print(f"MEMDEBUG [{stage}] engine drop test failed: {e!r}")
+    import tracemalloc
+    snap = tracemalloc.take_snapshot()
+    stats = snap.statistics("lineno")
+    print(f"MEMDEBUG [{stage}] tracemalloc total {sum(s.size for s in stats) / GB:.2f} GB, top lines:")
+    for st in stats[:15]:
+        print(f"MEMDEBUG     {st.size / GB:8.3f} GB {st.count:8d} blocks  {st.traceback[0].filename.split('/')[-1]}:{st.traceback[0].lineno}")
+    print(f"MEMDEBUG [{stage}] traced peak {tracemalloc.get_traced_memory()[1] / GB:.2f} GB", flush=True)
+    tracemalloc.reset_peak()
+
+
+def _states_key(frag_states):
+    """fingerprint of a fragment's states (sectors, shapes and the bytes of the vectors)"""
+    import hashlib
+    h = hashlib.blake2b(digest_size=16)
+    for chg in sorted(frag_states):
+        for mult in sorted(frag_states[chg]):
+            h.update(repr((chg, mult, len(frag_states[chg][mult]))).encode())
+            for v in frag_states[chg][mult]:
+                h.update(np.ascontiguousarray(v, dtype=float).tobytes())
+    return h.digest()
 
 
 
@@ -112,7 +212,8 @@ def save_states(path, states, csf_layout, **info):
     """
     writes the fragment states states[frag][chg][mult] (lists of CSF vectors) together with the CSF layout of their
     space ({chg: {mult: [(cfg, pos, dim)]}}, dens_provider.csf_layout) and optional info (e.g. the geometry), so that
-    load_states can map them onto another (selected) CSF space
+    load_states can map them onto another (selected) CSF space; csf_layout: one for all fragments, or a list (per
+    fragment, different fragments)
     """
     with open(path, "wb") as f:
         pickle.dump({"states": [{chg: {mult: [np.asarray(v, dtype=float) for v in vecs] for mult, vecs in by_mult.items()}
@@ -141,25 +242,27 @@ def map_states(states, old_layout, new_layout):
             out.setdefault(chg, {})[mult] = mapped
     return out
 
-def load_states(path, csf_layout, thresh=1e-8):
+def load_states(path, csf_layout_all, thresh=1e-8):
     """
     reads the states written by save_states and maps them onto the CSF space with csf_layout via their CFGs (the
     CSFs of a CFG do not depend on the rest of the space; CFGs missing in the new space are dropped, new ones get zero
     coefficients), then orthonormalizes them per sector (vectors with a norm below thresh after the mapping are
-    dropped). Returns (states[frag][chg][mult], info).
+    dropped). csf_layout: one for all fragments, or a list (per fragment; also the written layout may be such a list).
+    Returns (states[frag][chg][mult], info).
     """
     with open(path, "rb") as f:
         data = pickle.load(f)
-    old_layout = data["csf_layout"]
+    per_frag = lambda lay, f: lay[f] if isinstance(lay, (list, tuple)) else lay
     states = []
-    for frag_states in data["states"]:
+    for f_index, frag_states in enumerate(data["states"]):
+        old_layout, csf_layout_f = per_frag(data["csf_layout"], f_index), per_frag(csf_layout_all, f_index)
         mapped = {}
         for chg, by_mult in frag_states.items():
             for mult, vecs in by_mult.items():
-                if chg not in csf_layout or mult not in csf_layout[chg]:
+                if chg not in csf_layout_f or mult not in csf_layout_f[chg]:
                     continue
                 old = {cfg: (pos, dim) for cfg, pos, dim in old_layout[chg][mult]}
-                new_layout = csf_layout[chg][mult]
+                new_layout = csf_layout_f[chg][mult]
                 n_new = sum(dim for _, _, dim in new_layout)
                 out = []
                 for vec in vecs:
@@ -181,7 +284,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     exhaust_pool=False, lin_dep_thresh=1e-6, use_gradients=False, grad_level="herm", grad_conv_thresh=1e-5,
                     pool_order="given", embedded=None, use_davidson=False, davidson_tol=1e-5, davidson_max_iter=100,
                     davidson_max_size=40, dm_perturbation=1e-3, davidson_preconditioner=True, dm_vectors="right",
-                    state_weights=None, target_weights=None):
+                    state_weights=None, target_weights=None, space_conv_thresh=1e-6):
     """
     max_iter:              maximum number of enlarge-diagonalize-compress cycles
     target_state:          index (0: lowest root of the target block) or list of indices of the roots the states are
@@ -240,6 +343,13 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                            and the perturbation alpha/2 sum_t (Y_t Y_t^T + Z_t Z_t^T), Z_t the dimer-term contributions to
                            (H^eff)^T l); the error of the Ritz value in the truncated space is of the order of the
                            products of the parts of l and x outside of it
+    space_conv_thresh:     Davidson sweeps: converged only if additionally the state spaces have settled, i.e. in the
+                           last step of each fragment the weight of its new states outside the span of its previous ones,
+                           sum_i w_i (1 - |P_old v_i|^2) / sum_i w_i (w_i the eigenvalues of the reduced density matrix
+                           of the compression, summed over the sectors), is below this threshold (None: energy only).
+                           The energy alone can miss a new state: anthracene dimer, a restart sweep from the energy-
+                           converged states added a singlet state of weight 4e-4 (relative 7e-5) and lowered XR[0] by
+                           62 uEh
     state_weights:         if given (a list of two dicts), state_weights[frag][chg][mult] is set to the weights of the final
                            states in the reduced density matrix of their last compression (perturbed for the Davidson
                            sweeps), in the order of the states, e.g. to truncate the state space further afterwards
@@ -445,23 +555,44 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         diag = emb.diagonal()[mask] if davidson_preconditioner else None
         sigma = emb.sigma_T if transpose else emb.sigma
         max_size = min(max(davidson_max_size, 4 * k), n)
+        t_dav, t_sig, n_sig = time.time(), 0.0, 0
         def apply(v):
+            nonlocal t_sig, n_sig
+            t0 = time.time()
             x = np.zeros(mask.shape)
             x[mask] = v
-            return sigma(x)[mask]
-        def orthonormal_add(V, W, ts):
+            out = sigma(x)[mask]
+            t_sig += time.time() - t0
+            n_sig += 1
+            return out
+        # the subspace V and W = H^eff V in preallocated (max_size + k) x n blocks (rows), so that the products with
+        # them need no copies (before: lists, turned into arrays by every Ritz step and orthogonalization, ~4 copies
+        # of the subspace at once, ~24 GB for the phenalenyl dimer at n = 12.7 M); with XR_DAV_MEMMAP=<dir> the
+        # blocks are memory-mapped files in <dir> (the subspace streamed from disk by the products)
+        cap = max_size + k
+        if DAV_MEMMAP:
+            import tempfile
+            files = [tempfile.NamedTemporaryFile(dir=DAV_MEMMAP, suffix=".dav") for _ in range(2)]
+            V, W = (np.memmap(f.name, dtype=float, mode="w+", shape=(cap, n)) for f in files)
+        else:
+            V, W = np.empty((cap, n)), np.empty((cap, n))
+        m = 0
+        def orthonormal_add(ts):
             """appends the components of ts orthogonal to V (normalized, linearly independent ones only)"""
+            nonlocal m
             for t in ts:
+                t = np.array(t, dtype=float)
                 for _ in range(2):
-                    if V:
-                        t = t - np.array(V).T @ (np.array(V) @ t)
+                    if m:
+                        t -= V[:m].T @ (V[:m] @ t)
                 norm = np.linalg.norm(t)
                 if norm > 1e-10:
-                    V.append(t / norm)
-                    W.append(apply(V[-1]))
-        def ritz(Vm, Wm):
+                    V[m] = t / norm
+                    W[m] = apply(V[m])
+                    m += 1
+        def ritz():
             """the lowest k Ritz pairs by their real part, the vectors real (phase-fixed) and normalized"""
-            vals, vecs = sp.linalg.eig(Vm.T @ Wm)
+            vals, vecs = sp.linalg.eig(V[:m] @ W[:m].T)
             order = np.argsort(vals.real)[:k]
             thetas, Y = vals[order], vecs[:, order]
             for j in range(k):
@@ -471,22 +602,23 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             #  mixtures of degenerate ones are replaced by a real basis of their span)
             Y = real_eigenvectors(thetas.real, Y, degeneracy_tol=1e-8 + 1e-8 * np.abs(thetas.real).max())
             return thetas.real, Y
-        V, W = [], []
-        orthonormal_add(V, W, [x0[mask] for x0 in x0s])
-        orthonormal_add(V, W, [np.random.default_rng(len(V)).standard_normal(n) for _ in range(k - len(V))])
+        orthonormal_add([x0[mask] for x0 in x0s])
+        orthonormal_add([np.random.default_rng(m).standard_normal(n) for _ in range(k - m)])
         thetas, res = np.asarray(E0s, dtype=float), np.full(k, np.inf)
         for it in range(davidson_max_iter):
-            Vm, Wm = np.array(V).T, np.array(W).T
-            thetas, Y = ritz(Vm, Wm)
-            U, R = Vm @ Y, Wm @ Y - (Vm @ Y) * thetas
+            thetas, Y = ritz()
+            U, WY = V[:m].T @ Y, W[:m].T @ Y
+            R = WY - U * thetas
             res = np.linalg.norm(R, axis=0)
             if np.all(res < davidson_tol):
                 break
-            if len(V) + int(np.sum(res >= davidson_tol)) > max_size:
+            if m + int(np.sum(res >= davidson_tol)) > max_size:
                 # restart with the current Ritz vectors (orthonormalized, W transformed alike)
                 Q, Rq = np.linalg.qr(U)
-                WQ = (Wm @ Y) @ np.linalg.inv(Rq)
-                V, W = list(Q.T), list(WQ.T)
+                WQ = WY @ np.linalg.inv(Rq)
+                m = Q.shape[1]
+                V[:m], W[:m] = Q.T, WQ.T
+                Q = WQ = None
             ts = []
             for j in np.flatnonzero(res >= davidson_tol):
                 if davidson_preconditioner:
@@ -495,12 +627,18 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     ts.append(-R[:, j] / np.where(np.abs(denom) < 1e-4, np.copysign(1e-4, denom), denom))
                 else:
                     ts.append(R[:, j])
-            n_before = len(V)
-            orthonormal_add(V, W, ts)
-            if len(V) == n_before:
+            n_before = m
+            WY = R = None
+            orthonormal_add(ts)
+            ts = None
+            if m == n_before:
                 break
+        V = W = None
         print(f"Davidson{' (left)' if transpose else ''}: E = {np.array2string(thetas, precision=10)}, residuals "
               f"{np.array2string(res, precision=2)} after {it + 1} iterations (dimension {n})")
+        t_tot = time.time() - t_dav
+        print(f"TIMING Davidson: {t_tot:.1f} s, {n_sig} sigma {t_sig:.1f} s ({t_sig / max(n_sig, 1):.1f} s each), "
+              f"subspace algebra {t_tot - t_sig:.1f} s{' (memmap)' if DAV_MEMMAP else ''}")
         xs = []
         for j in range(k):
             x = np.zeros(mask.shape)
@@ -518,25 +656,85 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 vecs.append((x, False, w))
             else:
                 vecs += [(x, False, w / 2), (xl / np.linalg.norm(xl), True, w / 2)]
-        rhos = {sec: sum(w * v[rows] @ v[rows].T for v, _, w in vecs) for sec, rows in emb.rows.items()}
+        # rho = X X^T per sector, the columns of X: sqrt(w) v[rows] and sqrt(dm_perturbation w) y[rows] of the dimer
+        # terms y (only the ones with nonzero rows in the sector are kept).  If X has clearly fewer columns than rows,
+        # the eigenpairs come from the thin SVD of X (exact; O(n m^2) instead of the O(n^3) eigh of the dense n x n rho,
+        # which was ~25 % of the wall time of the naphthalene dimer, cc-pVDZ (10e,10o) fragments); otherwise rho is
+        # accumulated and only its largest max_states_per_sector + 1 eigenpairs are computed
+        change = {"missing": 0.0, "total": 0.0, "sin": 0.0, "counts": {}}
+        cols = {sec: [np.sqrt(w) * v[rows] for v, _, w in vecs] for sec, rows in emb.rows.items()}
+        n_cols = {sec: sum(c.shape[1] for c in cs) for sec, cs in cols.items()}
+        rhos = {}
+        def add(sec, block):
+            n = emb.rows[sec].stop - emb.rows[sec].start
+            if sec not in rhos and not COMPRESS_DENSE and n_cols[sec] + block.shape[1] <= COMPRESS_SVD_MAX_RATIO * n:
+                cols[sec].append(block)
+                n_cols[sec] += block.shape[1]
+                return
+            if sec not in rhos:
+                X = np.hstack(cols[sec])
+                rhos[sec] = X @ X.T
+                cols[sec] = None
+            rhos[sec] += block @ block.T
         if dm_perturbation > 0:
             # the dimer-term contributions one at a time (all of them at once: one dim_a x dim_b array per term)
             for v, tr, w in vecs:
                 for y in emb.dimer_terms(v, transpose=tr):
                     for sec, rows in emb.rows.items():
-                        rhos[sec] += dm_perturbation * w * (y[rows] @ y[rows].T)
+                        block = y[rows]
+                        if np.any(block):
+                            add(sec, np.sqrt(dm_perturbation * w) * block)
         for (chg, mult), rows in emb.rows.items():
-            eigvals, eigvecs = sp.linalg.eigh(rhos[(chg, mult)])
-            order = np.argsort(eigvals)[::-1]
-            eigvals, eigvecs = eigvals[order], eigvecs[:, order]
+            sec = (chg, mult)
+            n = rows.stop - rows.start
+            if sec not in rhos and COMPRESS_DENSE:
+                X = np.hstack(cols[sec])
+                rhos[sec] = X @ X.T
+            if sec not in rhos:
+                X = np.hstack(cols[sec])
+                cols[sec] = None
+                U, sv, _ = sp.linalg.svd(X, full_matrices=False, lapack_driver="gesdd")
+                eigvals, eigvecs = np.concatenate([sv ** 2, np.zeros(max(0, n - len(sv)))]), U
+                route = f"svd {n} x {X.shape[1]}"
+            elif COMPRESS_DENSE:
+                eigvals, eigvecs = sp.linalg.eigh(rhos.pop(sec))
+                route = f"eigh {n} (complete)"
+            else:
+                k = min(n, max_states_per_sector + 1)
+                eigvals, eigvecs = sp.linalg.eigh(rhos.pop(sec), subset_by_index=[n - k, n - 1])
+                eigvals, eigvecs = eigvals[::-1], eigvecs[:, ::-1]
+                route = f"eigh {n} (largest {k})"
+            order = np.argsort(eigvals, kind="stable")[::-1]
+            eigvals = eigvals[order]
+            eigvecs = eigvecs[:, order[order < eigvecs.shape[1]]]
             # states with a weight in the (perturbed) density matrix above dens_filter_thresh, at most max_states_per_sector
             n_keep = max(1, min(max_states_per_sector, int(np.sum(eigvals > dens_filter_thresh))))
+            # the change of the state space of the sector: the weight of the new states outside the old span
+            old = states[frag].get(chg, {}).get(mult, [])
+            w_new = np.maximum(eigvals[:n_keep], 0.0)
+            if len(old):
+                Q = np.linalg.qr(np.stack([np.asarray(o) for o in old], axis=1))[0]
+                proj = Q.T @ eigvecs[:, :n_keep]
+                out_new = np.clip(1.0 - np.sum(proj ** 2, axis=0), 0.0, 1.0)
+                out_old = np.clip(1.0 - np.sum(proj ** 2, axis=1), 0.0, 1.0) if n_keep >= len(old) else np.ones(1)
+                change["missing"] += float(w_new @ out_new)
+                change["sin"] = max(change["sin"], float(np.sqrt(max(out_new.max(), out_old.max()))))
+            else:
+                change["missing"] += float(w_new.sum())
+                change["sin"] = 1.0
+            change["total"] += float(w_new.sum())
+            change["counts"][sec] = (len(old), n_keep)
             states[frag][chg][mult] = [eigvecs[:, i].copy() for i in range(n_keep)]
             if state_weights is not None:
                 state_weights[frag].setdefault(chg, {})[mult] = eigvals[:n_keep]
             print(f"frag {frag}, chg {chg}, mult {mult}: {n_keep} states kept, dens eigvals "
                   f"{np.array2string(eigvals[:n_keep], precision=2)}, largest discarded "
-                  f"{eigvals[n_keep] if n_keep < len(eigvals) else 0.:.2e}")
+                  f"{eigvals[n_keep] if n_keep < len(eigvals) else 0.:.2e} ({route})")
+        rel = change["missing"] / change["total"] if change["total"] > 0 else 0.0
+        grown = {sec: c for sec, c in change["counts"].items() if c[0] != c[1]}
+        print(f"state space change of fragment {frag}: weight outside the previous space {rel:.2e} (relative), "
+              f"largest principal-angle sine {change['sin']:.2e}, states per sector changed {grown or 'none'}")
+        return rel
 
     energies, reduced_energies = [], []
     if use_davidson:
@@ -545,14 +743,33 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         if dm_vectors not in ("right", "left_right"):
             raise ValueError(f"unknown dm_vectors {dm_vectors!r}")
         all_roots = list(range(n_roots))
+        dens_kept = [None, None]    # (states key, densities) per fragment, see REUSE_DENS
+        space_changes = []          # per sweep step, see space_conv_thresh
         for it in range(max_iter):
             for frag in range(2):
                 print(f"\n###### Davidson sweep {it}, fragment {frag} ######")
                 dens = emb = None    # (the previous densities and H^eff are released before building the new ones)
-                dens = [build_dens(f, states[f]) for f in range(2)]
+                keys = [_states_key(states[f]) if REUSE_DENS else None for f in range(2)]
+                for f in range(2):
+                    if dens_kept[f] is not None and dens_kept[f][0] != keys[f]:
+                        dens_kept[f] = None
+                dens = []
+                t_step = time.time()
+                for f in range(2):
+                    if dens_kept[f] is None:
+                        dens_kept[f] = (keys[f], build_dens(f, states[f]))
+                    else:
+                        print(f"densities of fragment {f} reused (states unchanged)")
+                    dens.append(dens_kept[f][1])
+                if not REUSE_DENS:
+                    dens_kept = [None, None]
+                t_dens = time.time() - t_step
                 E, root_vecs, n_states = solve(dens, roots=all_roots)
+                t_solve = time.time() - t_step - t_dens
                 emb = embedded(frag, dens, last.H1)
                 x0s = [emb.states_to_csf(drop_empty_sectors(states[frag]), d if frag == 0 else d.T) for d in root_vecs]
+                t_emb = time.time() - t_step - t_dens - t_solve
+                t_d = time.time()
                 thetas, xs = davidson(emb, x0s, np.atleast_1d(E))
                 if dm_vectors == "left_right":
                     x_lefts = davidson(emb, xs, thetas, transpose=True)[1]
@@ -560,11 +777,26 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 else:
                     x_lefts = None
                 energies.append(thetas[target_states] if len(target_states) > 1 else thetas[target_states[0]])
-                davidson_compress(frag, emb, [xs[k] for k in target_states], x_lefts)
+                t_d = time.time() - t_d
+                t_c = time.time()
+                space_changes.append(davidson_compress(frag, emb, [xs[k] for k in target_states], x_lefts))
+                t_c = time.time() - t_c
+                print(f"TIMING [Davidson sweep {it}, fragment {frag}] total {time.time() - t_step:.1f} s: densities "
+                      f"{t_dens:.1f}, solve {t_solve:.1f}, H^eff setup {t_emb:.1f}, Davidson {t_d:.1f}, compress {t_c:.1f}")
+                memory_report(f"Davidson sweep {it}, fragment {frag}")
+                if MEMDEBUG:
+                    _memdebug(f"Davidson sweep {it}, fragment {frag}", emb,
+                              {"xs": sum(x.nbytes for x in xs), "states": sum(np.asarray(v).nbytes for f in range(2)
+                               for bm in states[f].values() for vs in bm.values() for v in vs)})
                 print(f"History of embedded XR[0] energies (without nuc_rep):", energies)
+            print("History of the state space changes (relative weight outside the previous space):",
+                  np.array2string(np.array(space_changes), precision=2))
             if len(energies) > 2 and np.all(np.abs(energies[-1] - energies[-3]) < conv_thresh):
-                print("Converged!!!")
-                break
+                if space_conv_thresh is None or max(space_changes[-2:]) < space_conv_thresh:
+                    print("Converged!!!")
+                    break
+                print(f"energy converged, but the state spaces still change ({max(space_changes[-2:]):.2e} >= "
+                      f"space_conv_thresh {space_conv_thresh:.1e})")
         else:
             print(f"WARNING: max_iter = {max_iter} reached before convergence")
         for frag in range(2):

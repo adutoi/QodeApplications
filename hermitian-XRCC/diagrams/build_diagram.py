@@ -70,7 +70,7 @@ def build_diagram(contraction, Dchgs, permutations):
                 if len(couplings) == 0:
                     return None
                 supersys_info.timings.start()
-                result = 0.0
+                result = None
                 for prefactor, channels in couplings:
                     if channels is None:  # plain old unrestricted workflow without spin-adaptation
                         Xk = X
@@ -81,15 +81,28 @@ def build_diagram(contraction, Dchgs, permutations):
                     Xp = pair_proxy(Xk, contraction, supersys_info)
                     Xk = fold_proxy(Xk, contraction, supersys_info) if Xp is Xk else Xp
                     # accumulate all allowed combinations of multiplicities and rank with corresponding prefactor
-                    result += (
-                        prefactor
-                        * contraction(Xk, **args)
-                    )
-
-                result *= phase
+                    # (one pass per coupling instead of three: the result is always a fresh array, as callers add
+                    #  into it in place, so the first term is scaled into a new array, never kept as it came)
+                    term = contraction(Xk, **args)
+                    if result is None:
+                        if isinstance(term, numpy.ndarray):
+                            result = term * (prefactor * phase) if prefactor * phase != 1 else term.copy()
+                        else:
+                            result = 0.0 + (prefactor * phase) * term
+                    elif isinstance(result, numpy.ndarray) and isinstance(term, numpy.ndarray) \
+                            and result.shape == numpy.broadcast_shapes(result.shape, term.shape):
+                        if prefactor * phase == 1:
+                            result += term
+                        elif prefactor * phase == -1:
+                            result -= term
+                        else:
+                            result += (prefactor * phase) * term
+                    else:
+                        result = result + (prefactor * phase) * term
                 supersys_info.timings.record(label)
                 return result
 
+            do_contraction.empty = len(couplings) == 0
             return do_contraction
         # build list of fully qualified diagram contraction functions for permutations where charge criteria met
         if permutations is None:  # handles 0-mer/identity case
