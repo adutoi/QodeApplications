@@ -296,9 +296,9 @@ class StreamedDensities:
         INSTANCES.add(self)
         self._chunk_memo, self._n_channels = OrderedDict(), {}    # see _chunked
         self._eye = None                                          # identity of the active space (_two_stage)
-        # the V contractions of the 5-/6-index types on their rank-0 pairs (sigma_route.py; needs selected spaces)
-        self._sigma_route = sigma_route.SigmaRoute(self) if sigma_route.SIGMA_ROUTE and kernel and \
-                            getattr(fragment, "selected", False) else None
+        # the V contractions of the 5-/6-index types on their rank-0 pairs (sigma_route.py; selected and complete
+        # spaces, the latter on the fragment's own engine)
+        self._sigma_route = sigma_route.SigmaRoute(self) if sigma_route.SIGMA_ROUTE and kernel else None
         self._transform_memo, self._transform_bytes = OrderedDict(), 0    # see _transformed
         self.native = set()    # names of the types hummr computes (lowering and self-adjoint) up to xr_level
         for level in range(xr_level + 1):

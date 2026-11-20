@@ -208,6 +208,27 @@ def apply_memory_budget(memory_budget, n_frag=2):
     densities (see hummr_dens/streamed.py). For a dimer of one molecule (one shared hummr instance) the caches add up
     to B/8 + B/16 + B/4 + 2 x (B/8 + B/16) = 13/16 B, the rest is left for live data and transient chunks (before:
     up to 1.4 B, mains/xr_performance_optimizations.md). Returns the budget of one density provider.
+
+    The complete split of B (dimer, provider budget P = B/2, hummr engine share M = P/2 = B/4; every size can be
+    overridden by its environment variable, see the modules):
+      precontract large intermediates                    B/8     (here)
+      precontract small intermediates                    B/16    (here)
+      hummr density engines (ket sides, rest densities)  M = B/4 (streamed.py, set_density_cache_limit; shared
+                                                                  hummr instance: counted once)
+      hummr shared op lists (SharedOps)                  M = B/4 (follows set_density_cache_limit; this is on top of
+                                                                  the 13/16 B above, i.e. 17/16 B in total, accepted
+                                                                  as live data dominates anyway; before: fixed 8 GB)
+      explicit densities, per provider                   P/4 = B/8   (streamed.py, EXPLICIT_FRACTION)
+      transformed densities / transient chunks, per prov P/8 = B/16  (streamed.py, CACHED_DENSITY_FRACTION)
+      sigma route (selected spaces only), per provider   open chunks M/4, v_b caches M/4, extended engine M/2,
+                                                         J engines M/2 in total (hummr_dens/sigma_route.py)
+      hummr owned embedding (transient)                  at most min(4 GB, M), else the thread-local form
+                                                         (fixed 512 MB, kEmbedLocalBytes in densities_general.cpp)
+    Not covered: the explicit small densities (< 4 operators), integrals, Python transients, hummr's transient
+    intermediates within one call and its thread-local chain outputs (HUMMR_CHAIN_LOCAL_MAX entries per thread).
+    The bridge splits its own budget (xr_workflow.run_xr: kernel memo B/3; bridge_mixed.MixedEvaluator ~7/8 B).
+    The split is proportional for now; at large budgets presumably only the large precontract cache (and the hummr
+    engines) should keep growing, to be refined from cache statistics of profiled runs.
     """
     precontract_module.set_large_cache_limit(memory_budget / 8)
     precontract_module.set_small_cache_limit(memory_budget / 16)

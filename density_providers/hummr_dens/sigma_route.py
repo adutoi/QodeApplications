@@ -38,7 +38,9 @@ term D (layout (c_q, c_p, a_s, at_Y), (c_q, a_s) of rank 0, (c_p, at_Y) of rank 
 The intermediate J has to run over all CFGs connected to the ket space by the remaining operators (one or two
 electrons removed, or a single excitation), which are not in the selected spaces: v_b is built by a second hummr
 engine whose sectors are the selected CFGs extended by these (no CI solution, get_states with 0 roots), the states
-embedded by their CFG blocks (csf_layout).  Cost: one open two-body contraction per bra state (instead of the
+embedded by their CFG blocks (csf_layout).  For complete CI spaces the extension adds nothing (every sector has all
+its CFGs, and hummr has all multiplicities of the requested charges, see with_intermediate_sectors): the fragment's own
+engine serves with an identity embedding (_identity).  Cost: one open two-body contraction per bra state (instead of the
 n_act^4 x CSFs ket-side intermediates per ket for cccaaa) and the small densities between v_b and the kets.
 
 XR_SIGMA_ROUTE=0 switches it off (kernel route as before); XR_SIGMA_CHECK=1 compares every result with the kernel.
@@ -54,9 +56,15 @@ from hummr_dens import recouple as rc
 SIGMA_ROUTE = os.environ.get("XR_SIGMA_ROUTE", "1") == "1"
 SIGMA_CHECK = os.environ.get("XR_SIGMA_CHECK", "") == "1"
 TIMINGS = os.environ.get("HUMMR_XR_TIMINGS", "") != ""
-OPEN_CHUNK_BYTES = float(os.environ.get("XR_SIGMA_CHUNK_BYTES", 4e9))   # ket-side bytes of one open contraction
-V_CACHE_BYTES = float(os.environ.get("XR_SIGMA_CACHE_BYTES", 4e9))      # cached v_b vectors
-EXT_CACHE_BYTES = float(os.environ.get("XR_SIGMA_EXT_CACHE_BYTES", 8e9))  # density cache of the extended engine
+# The sizes below are the defaults without a memory budget (provider.memory_budget None); with a budget they scale
+# with the provider's engine share M = provider.memory_budget (see SigmaRoute.__init__): open chunks M/4 (as the
+# transient chunks of streamed.py), v_b caches M/4, extended engine M/2, every J engine M/(2 J_ENGINES).  An explicit
+# environment variable wins in both cases.
+def _env_bytes(name):
+    return float(os.environ[name]) if os.environ.get(name) else None
+OPEN_CHUNK_BYTES = _env_bytes("XR_SIGMA_CHUNK_BYTES") or 4e9         # ket-side bytes of one open contraction
+V_CACHE_BYTES = _env_bytes("XR_SIGMA_CACHE_BYTES") or 4e9            # cached v_b vectors
+EXT_CACHE_BYTES = _env_bytes("XR_SIGMA_EXT_CACHE_BYTES") or 8e9      # density cache of the extended engine
 # the commutator term of cccaaa from the explicit ccaa density (restr_ca 1) of the sector pair and a GEMM, instead of
 # hummr's kernel with the free axis X of U (naphthalene XR[2]: 57 s with the kernel)
 COMM_EXPLICIT = os.environ.get("XR_SIGMA_COMM_EXPLICIT", "1") == "1"
@@ -73,7 +81,7 @@ OPEN3_ORDER = os.environ.get("XR_SIGMA_OPEN3_ORDER", "left")
 # outputs; anthracene 267 s vs 392 s), "diag" (one call per free index, all trial states) or "general" (all at once)
 OPEN3_MODE = os.environ.get("XR_SIGMA_OPEN3_MODE", "trial")
 J_ENGINES = int(os.environ.get("XR_SIGMA_J_ENGINES", 8))
-J_CACHE_BYTES = float(os.environ.get("XR_SIGMA_J_CACHE_BYTES", 1e9))    # density cache of each J engine
+J_CACHE_BYTES = _env_bytes("XR_SIGMA_J_CACHE_BYTES") or 1e9           # density cache of each J engine
 # XR_SIGMA_DROP_OPEN=1: the engines of the open contractions of _v_vectors dropped after each call (the bra states are
 # the fixed fragment states, so they can recur with other W: a memory/time trade-off, off by default)
 SIGMA_DROP_OPEN = os.environ.get("XR_SIGMA_DROP_OPEN", "0") == "1"
@@ -140,6 +148,13 @@ class SigmaRoute:
 
     def __init__(self, provider):
         self.p = provider
+        M = provider.memory_budget
+        scaled = lambda env, frac, default: (_env_bytes(env) if _env_bytes(env) is not None else
+                                             default if M is None else frac * M)
+        self._open_chunk = scaled("XR_SIGMA_CHUNK_BYTES", 0.25, OPEN_CHUNK_BYTES)
+        self._v_cache = scaled("XR_SIGMA_CACHE_BYTES", 0.25, V_CACHE_BYTES)
+        self._ext_cache = scaled("XR_SIGMA_EXT_CACHE_BYTES", 0.5, EXT_CACHE_BYTES)
+        self._j_cache = scaled("XR_SIGMA_J_CACHE_BYTES", 0.5 / J_ENGINES, J_CACHE_BYTES)
         self._v = {}            # (bra sector, swapped, W key) -> list of v_b (extended layout)
         self._v_bytes = 0
         self._emb = {}          # (sector, swapped / "bra"/"ket", id) -> embedded vectors
@@ -196,6 +211,10 @@ class SigmaRoute:
         engines = frag.__dict__.setdefault("_sigma_ext", {})
         if kind in engines:
             return engines[kind]
+        if not getattr(frag, "selected", False):
+            # complete spaces: nothing to extend, the fragment's own engine (its cache limit stays the provider's)
+            engines[kind] = (frag, self._identity(frag))
+            return engines[kind]
         from hummr_dens.pybind_interface import HummrXRFragment
         t0 = time.time()
         layout = frag.csf_layout()
@@ -206,8 +225,7 @@ class SigmaRoute:
         eng._engine.get_states({chg: {mult: 0 for mult in by_mult} for chg, by_mult in spaces.items()}, frag.xr_level)
         # (its density engines: the open contractions of the bra states, little reuse; anthracene XR[1] peaked at 87 GB
         #  with half the memory budget for them)
-        eng._engine.set_density_cache_limit(int(EXT_CACHE_BYTES if self.p.memory_budget is None
-                                                else min(EXT_CACHE_BYTES, self.p.memory_budget / 2)))
+        eng._engine.set_density_cache_limit(int(self._ext_cache))
         ext_layout = eng.csf_layout()
         # embedding maps: original CSF positions -> extended positions, per sector
         maps = {}
@@ -254,7 +272,7 @@ class SigmaRoute:
         #  the 0.9 M CSF sectors, peaked at 87 GB instead of ~60 GB; with the shared op lists (hummr) one state per
         #  call costs little)
         per_vec = 8.0 * n * n * dim * 2
-        chunk = max(1, int(OPEN_CHUNK_BYTES // per_vec))
+        chunk = max(1, int(self._open_chunk // per_vec))
         t0 = time.time()
         vs = []
         chg, mult = bra_sector
@@ -267,7 +285,7 @@ class SigmaRoute:
             eng._engine.drop_open_engines()
         STATS["s_open"] += time.time() - t0
         nbytes = sum(v.nbytes for v in vs)
-        if self._v_bytes + nbytes > V_CACHE_BYTES:
+        if self._v_bytes + nbytes > self._v_cache:
             self._v.clear()
             self._v_bytes = 0
         self._v[key] = vs
@@ -360,6 +378,14 @@ class SigmaRoute:
         from hummr_dens.pybind_interface import HummrXRFragment
         t0 = time.time()
         layout = frag.csf_layout()
+        if not getattr(frag, "selected", False):
+            # complete spaces: the fragment's own engine, if it has every multiplicity of charge chg_J (hummr then
+            # has their complete spaces, which contain whatever the operators reach); otherwise the generic engine
+            # below (complete CFG lists)
+            j_mults = [m for m in frag.multiplicities(chg_J) if m in layout.get(chg_J, {})]
+            if j_mults and len(j_mults) == len(frag.multiplicities(chg_J)):
+                cache[key] = (frag, self._identity(frag), j_mults)
+                return cache[key]
         spaces = {(chg, mult): {c for c, _, _ in entries} for chg, by_mult in layout.items() for mult, entries in by_mult.items()}
         src = set()
         for (chg, mult), cfgs in spaces.items():
@@ -382,7 +408,7 @@ class SigmaRoute:
         eng.initialize(frag.input_file)
         eng.set_selected_cfgs(sel)
         eng._engine.get_states({chg: {mult: 0 for mult in by_mult} for chg, by_mult in sel.items()}, frag.xr_level)
-        eng._engine.set_density_cache_limit(int(J_CACHE_BYTES))
+        eng._engine.set_density_cache_limit(int(self._j_cache))
         ext_layout = eng.csf_layout()
         maps = {}
         for chg, by_mult in layout.items():
@@ -403,6 +429,16 @@ class SigmaRoute:
             print(f"sigma route (open index): J engine charge {chg_J} from charge {chg_src} by {''.join(seq)}: "
                   f"CSFs {[(m, maps[(chg_J, m)][2]) for m in j_mults]}, setup {time.time() - t0:.1f} s", flush=True)
         return cache[key]
+
+    @staticmethod
+    def _identity(frag):
+        """embedding maps of a complete fragment onto its own engine: {(chg, mult): (src, dst, dim)}, src = dst"""
+        maps = {}
+        for chg, by_mult in frag.csf_layout().items():
+            for mult, entries in by_mult.items():
+                idx = np.arange(sum(n for _, _, n in entries))
+                maps[(chg, mult)] = (idx, idx, len(idx))
+        return maps
 
     @staticmethod
     def _embed_in(maps, sector, vecs):
@@ -556,8 +592,8 @@ class SigmaRoute:
             STATS["n_open"] += 1
         STATS["s_open"] += time.time() - t0
         out = out.reshape(out.shape[0], m * n)
-        if cache and out.nbytes <= V_CACHE_BYTES:
-            while self._v3 and self._v3_bytes + out.nbytes > V_CACHE_BYTES:
+        if cache and out.nbytes <= self._v_cache:
+            while self._v3 and self._v3_bytes + out.nbytes > self._v_cache:
                 self._v3_bytes -= self._v3.pop(next(iter(self._v3))).nbytes
             self._v3[key] = out
             self._v3_bytes += out.nbytes
@@ -576,7 +612,7 @@ class SigmaRoute:
         other = self._embed_in(maps, other_sector, other_states)
         dim_J = maps[J][2]
         n_t = len(trial_states)
-        chunk = max(1, min(n_t, int(OPEN_CHUNK_BYTES // (8.0 * dim_J * n * 3))))
+        chunk = max(1, min(n_t, int(self._open_chunk // (8.0 * dim_J * n * 3))))
         out = {}
         for i0 in range(0, n_t, chunk):
             i1 = min(n_t, i0 + chunk)
@@ -619,7 +655,7 @@ class SigmaRoute:
         if key not in self._v:
             n = W.shape[0]
             dim = len(bra_vecs[0])
-            chunk = max(1, int(OPEN_CHUNK_BYTES // (8.0 * n * n * dim * 2)))
+            chunk = max(1, int(self._open_chunk // (8.0 * n * n * dim * 2)))
             vs = []
             for i0 in range(0, len(bra_vecs), chunk):
                 sig = np.asarray(self.p.fragment._engine.contract_density_open(
