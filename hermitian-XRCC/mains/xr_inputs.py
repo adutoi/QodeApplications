@@ -135,10 +135,57 @@ End
     return paths
 
 
-def scf_orbitals(atoms, charge, mult, basis, aux, out):
-    """high-spin ROHF (rohf.py; RHF for mult = 1) orbitals of a fragment, written as a hummr .C0 file in the order
-    [doubly occupied] [singly occupied] [virtuals]; returns the path (an existing file is reused)"""
+def hummr_scf(atoms, charge, mult, basis, aux, out, ints="RI", conv_tol=1e-8, max_iter=200, level_shift=0.0,
+              guess=None):
+    """high-spin ROHF (RHF for mult = 1) of a fragment with hummr's SCF (CalcType SCF), run in <out>_scf/; copies the
+    .C0 hummr writes ([doubly occupied] [singly occupied] [virtuals], canonical within each block) to out and returns
+    the SCF energy.  guess: an optional .C0 file as the orbital guess (default: hummr's core Hamiltonian guess)."""
+    import re
+    import shutil
+    import subprocess
+    work = os.path.abspath(out[:-3] + "_scf" if out.endswith(".C0") else out + "_scf")
+    os.makedirs(work, exist_ok=True)
+    guess_line = f"\n  OrbGuessName {os.path.abspath(guess)}" if guess else ""
+    shift_line = f"\n  LevelShift {level_shift}" if level_shift else ""
+    with open(f"{work}/scf.inp", "w") as fh:
+        fh.write(f"""General
+  CalcType SCF
+  Charge {charge}
+  Mult {mult}
+  Ints {ints}
+  Basis {basis}
+  AuxBasis {aux}{guess_line}
+End
+
+SCF
+  SCFType {"RHF" if mult == 1 else "ROHF"}
+  ConvTol {conv_tol}
+  MaxIter {max_iter}{shift_line}
+End
+
+Geom
+{geom_block(atoms)}
+End
+""")
+    with open(f"{work}/scf.out", "w") as fh:
+        subprocess.run(["hummr", "scf.inp"], stdout=fh, stderr=subprocess.STDOUT, cwd=work, check=True)
+    found = re.findall(r"E\(SCF\) = +(-?\d+\.\d+)", open(f"{work}/scf.out").read())
+    if not found:
+        raise RuntimeError(f"hummr SCF did not converge, see {work}/scf.out")
+    shutil.copyfile(f"{work}/scf.C0", out)
+    return float(found[-1])
+
+
+def scf_orbitals(atoms, charge, mult, basis, aux, out, engine="hummr", **kw):
+    """high-spin ROHF (RHF for mult = 1) orbitals of a fragment, written as a hummr .C0 file in the order
+    [doubly occupied] [singly occupied] [virtuals]; returns the path (an existing file is reused).
+    engine = "hummr": hummr's SCF (RI-JK with the aux basis, DIIS; keyword arguments go to hummr_scf);
+             "python": rohf.py (lible + numpy, the same RI-JK and ROHF)"""
     if not os.path.exists(out):
+        if engine == "hummr":
+            E = hummr_scf(atoms, charge, mult, basis, aux, out, **kw)
+            print(f"{'RHF' if mult == 1 else 'ROHF'} (hummr) {out}: E = {E:.10f}", flush=True)
+            return os.path.abspath(out)
         from rohf import rohf
         E, eps, C, S, n_docc, n_socc = rohf([(s, np.asarray(r, dtype=float)) for s, r in atoms], charge, mult,
                                             lible_basis_name(basis), lible_basis_name(aux, aux=True), verbose=False)
