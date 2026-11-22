@@ -597,7 +597,10 @@ class MixedEvaluator(object):
             self._keep_slice = slice(int(self.keep[0]), int(self.keep[-1]) + 1)
         self.space, self.tables = assembly.tables.space, assembly.tables
         self.orders = set(range(nmax + 1) if orders is None else orders)
-        self.chunk_bytes, self.open_bytes, self.dense_bytes = memory_budget / 32, memory_budget / 512, memory_budget / 32
+        # (the intermediates formed at a time: B/32, at most XR_TRANSIENT_CAP_BYTES, as the transient chunks of streamed.py)
+        from hummr_dens.streamed import TRANSIENT_CAP_BYTES
+        self.chunk_bytes = min(memory_budget / 32, TRANSIENT_CAP_BYTES)
+        self.open_bytes, self.dense_bytes = memory_budget / 512, memory_budget / 32
         if "XR_MIXED_OPEN_BYTES" in os.environ:     # (tests: forces the per-structure hummr route for small densities)
             self.open_bytes = self.dense_bytes = float(os.environ["XR_MIXED_OPEN_BYTES"])
         # The shares of memory_budget B (this stage runs after the weak terms, whose caches are released by then):
@@ -873,7 +876,7 @@ class MixedEvaluator(object):
             print(f"MIXED MEMDEBUG start: RSS {_rss() / 1e9:.2f} GB, {n} product states, {len(groups)} keys, groups "
                   f"{groups_bytes / 1e9:.2f} GB", flush=True)
         y_max = [0]
-        # (bridge_parallel: the loop over the quads in forked workers if XR_BRIDGE_WORKERS > 1; one unit of work is
+        # (bridge_parallel: the loop over the quads in forked workers if XR_WORKERS > 1; one unit of work is
         #  a run of quads with the same transition of fragment A, so its held densities stay with one worker)
         import bridge_parallel
         def body():

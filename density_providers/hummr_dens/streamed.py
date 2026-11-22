@@ -43,6 +43,10 @@ from collections import OrderedDict
 
 import numpy as np
 import opt_einsum as oe
+try:
+    import state_window    # (hermitian-XRCC: the state chunks of XR_term)
+except ImportError:
+    state_window = None
 
 # XR_KERNEL_STATS=1: every hummr kernel contraction (_kernel) keyed by (provider, type, sector pair, channel, labels,
 # tensor contents), with the context set by the caller (KERNEL_CONTEXT[0], e.g. the bridge's (S_w, term)): the time
@@ -131,13 +135,29 @@ from dens_util import adjoint_name
 from spin_tensors import reversal, cg2
 
 STREAMED_MIN_OPS = 4    # types with at least this many operators are streamed, the others kept explicitly
-# The provider's budget P (memory_budget of the constructor): P/2 for hummr's density engines (the engine limit of
-# the fragment; one shared hummr instance for a homodimer), EXPLICIT_FRACTION of the other half (P/4) for the LRU
-# cache of explicit densities (_native), CACHED_DENSITY_FRACTION of it (P/8) for the transformed densities and as the
-# size of the transient chunks; the rest of P for live data.  With apply_memory_budget (B/2 per fragment, B/8 and B/16
-# for the pre-contraction caches) the caches of a dimer add up to 13/16 B (before: up to 1.4 B, see
-# mains/xr_performance_optimizations.md)
+# The provider's budget P (memory_budget of the constructor) gives the share M = P/2 (self.memory_budget): M for
+# hummr's engine of the fragment (densities and shared op lists half each, engine_limit; one shared hummr instance for a
+# homodimer), and in units of M EXPLICIT_FRACTION for the LRU cache of explicit densities (_native),
+# CACHED_DENSITY_FRACTION for the transformed densities and as the size of the transient chunks (at most
+# TRANSIENT_CAP_BYTES), the reuse cache, the batch memo, the chunk memo and the sigma route (provider_fraction).
+# get_xr_result_spin_adapt.budget_shares chooses P so that all of them (and the pre-contraction caches) add up to the
+# budget B of the build (before 2026-11-20: P = B/2, with the op lists, the sigma route and the chunk memo on top)
 EXPLICIT_FRACTION = 0.5
+# hummr's density cache limit of the fragment engine: ENGINE_DENSITY_FRACTION of the engine share M; hummr's shared op
+# lists (SharedOps) follow that limit, so densities and op lists together stay within M (before: the limit was M, and
+# the op lists came on top)
+ENGINE_DENSITY_FRACTION = 0.5
+def engine_limit(M):
+    """the density cache limit (bytes) of a hummr engine with the share M (densities + shared op lists)"""
+    return int(ENGINE_DENSITY_FRACTION * M)
+# _chunked: the results kept for the other channels (_chunk_memo), CHUNK_MEMO_FRACTION of the provider cache (before:
+# up to the whole provider cache)
+CHUNK_MEMO_FRACTION = 0.25
+# the transient chunks (explicit densities built for chunks of bra states, transformed densities, the kernel's rest
+# densities, the hummr-side limits of these calls) are at most min(CACHED_DENSITY_FRACTION x provider cache,
+# TRANSIENT_CAP_BYTES): beyond a few hundred MB larger chunks bring no speed, only a higher peak, so with large
+# budgets only the caches grow
+TRANSIENT_CAP_BYTES = float(os.environ.get("XR_TRANSIENT_CAP_BYTES") or 2e9)
 CACHED_DENSITY_FRACTION = 0.25    # largest explicit density channel (of the cache) built at once, see _prefer_cached, _chunked
 CHUNK_MEMO_SIZE = 4               # requests whose results for the other channels _chunked keeps
 CHUNK_CHANNELS_GUESS = 4          # channels per sector pair assumed by _chunked before the first chunk
@@ -170,6 +190,12 @@ BATCH_MAX_TENSORS = int(os.environ.get("XR_BATCH_MAX_TENSORS", 8))
 BATCH_MEMO_FRACTION = 1 / 16
 BATCH_MAX_UNUSED = 2
 BATCH_DEBUG = os.environ.get("XR_BATCH_DEBUG", "") == "1"
+def provider_fraction():
+    """the caches and transients of one provider in units of its share M = memory_budget / 2 (without hummr's engine of
+    the fragment, which can be shared by the providers of identical fragments): explicit densities, transformed
+    densities, one transient chunk, the reuse cache, the batch memo, the chunk memo and the sigma route"""
+    return (EXPLICIT_FRACTION + 2 * CACHED_DENSITY_FRACTION + REUSE_FRACTION + BATCH_MEMO_FRACTION + CHUNK_MEMO_FRACTION
+            + sigma_route.SIGMA_FRACTION)
 INSTANCES = weakref.WeakSet()    # the live providers (memory diagnostics, cache_bytes)
 ROUTE_CALLS = {}                  # the routes of the active contractions of all providers, printed at exit
 def _count(provider, key, n=1):
@@ -287,7 +313,7 @@ class StreamedDensities:
         # the calls (ket sides, block operators, normal-ordering rest densities; without a budget hummr's default)
         self.memory_budget = None if memory_budget is None else memory_budget / 2
         if memory_budget is not None:
-            fragment._engine.set_density_cache_limit(int(memory_budget / 2))
+            fragment._engine.set_density_cache_limit(engine_limit(self.memory_budget))
         self._cache, self._cache_bytes = OrderedDict(), 0
         self._memo_finalizer = None    # (drops this provider's entries of the kernel memo, see _kernel)
         self._bench_seen = {}
@@ -322,10 +348,63 @@ class StreamedDensities:
         slot_orbitals: {free label: active orbitals} the caller needs on these free slots only; hummr's kernel then
         skips the other orbitals (their entries are zero), the other routes compute them anyway (only a speedup)
         """
+        window = state_window.provider_for(self) if state_window is not None else None
+        if window is not None:
+            return window.contract(name, chg_pair, channel, rho_labels, operands, slot_orbitals)
         labels = [0, 1] + list(rho_labels) + [l for _, ls in operands for l in ls]
         out = sorted({l for l in labels if isinstance(l, int)})
         return self._full(name, tuple(chg_pair), tuple(channel), (0, 1), list(rho_labels), operands, out, False,
                           slot_orbitals or None)
+
+    def windowed(self, sector, start, stop):
+        """
+        this provider for the bra states start:stop of the bra sector (chg, mult) and all other states unchanged (a
+        state chunk, see hermitian-XRCC/state_window.py): the bra vectors, the small active densities (their bra axis,
+        or for the swapped ones the ket axis, the bra states as kets) and the overlaps restricted to them; the caches
+        are its own (empty), the engines and the extended spaces of the sigma route are shared
+        """
+        chg, mult = sector
+        rows = slice(int(start), int(stop))
+        clone = object.__new__(StreamedDensities)
+        clone.__dict__.update(self.__dict__)
+        clone.bra = {c: dict(by_mult) for c, by_mult in self.bra.items()}
+        clone.bra[chg][mult] = list(self.bra[chg][mult])[rows]
+        def sliced(by_name, axis):
+            out = {}
+            for name, by_chg in by_name.items():
+                out[name] = {}
+                for chg_pair, by_channel in by_chg.items():
+                    if chg_pair[axis] != chg:
+                        out[name][chg_pair] = by_channel
+                        continue
+                    out[name][chg_pair] = {channel: ((np.asarray(rho)[rows] if axis == 0 else np.asarray(rho)[:, rows])
+                                                     if channel[axis] == mult else rho)
+                                           for channel, rho in by_channel.items()}
+            return out
+        clone.active_small = {False: sliced(self.active_small[False], 0), True: sliced(self.active_small[True], 1)}
+        if self.overlaps is None:
+            # (the same bra and ket states: the identity, its rows / columns of the window)
+            eye = {(c, m): np.eye(len(vecs)) for c, by_mult in self.ket.items() for m, vecs in by_mult.items()}
+            clone.overlaps = {False: {k: (S[rows] if k == (chg, mult) else S) for k, S in eye.items()},
+                              True: {k: (S[:, rows] if k == (chg, mult) else S) for k, S in eye.items()}}
+        else:
+            clone.overlaps = {False: {k: (np.asarray(S)[rows] if k == (chg, mult) else S) for k, S in self.overlaps[False].items()},
+                              True: {k: (np.asarray(S)[:, rows] if k == (chg, mult) else S) for k, S in self.overlaps[True].items()}}
+        clone.calls = {"kernel": 0, "explicit": 0}
+        # (the caches of the clones come on top of the parent's, which stay: each clone gets 1 / (1 + MAX_CLONES) of the
+        # parent's share, so the provider with its clones stays within twice its budget; with the full share each, the
+        # Be2 cc-pVTZ 3.5 A K = 1 bridge (B = 20 GB) grew from 57 GB to an out-of-memory kill at 90 GB)
+        if self.memory_budget is not None:
+            clone.memory_budget = self.memory_budget / (1 + getattr(state_window, "MAX_CLONES", 2))
+        clone._cache, clone._cache_bytes = OrderedDict(), 0
+        clone._memo_finalizer = None
+        clone._batch_memo, clone._batch_recipes, clone._batch_bytes = OrderedDict(), {}, 0
+        clone._reuse_cache, clone._reuse_bytes, clone._reuse_pending = OrderedDict(), 0, False
+        clone._chunk_memo = OrderedDict()
+        clone._transform_memo, clone._transform_bytes = OrderedDict(), 0
+        clone._sigma_route = sigma_route.SigmaRoute(clone) if self._sigma_route is not None else None
+        INSTANCES.add(clone)
+        return clone
 
     def contract_transformed(self, name, chg_pair, channel, rho_labels, matrices, operands):
         """
@@ -334,6 +413,9 @@ class StreamedDensities:
         hummr's transformation (all slots, the others with the identity, _two_stage) and then contracted with the
         operands (see transform_fits for the size)
         """
+        window = state_window.provider_for(self) if state_window is not None else None
+        if window is not None:
+            return window.contract_transformed(name, chg_pair, channel, rho_labels, matrices, operands)
         rho = [("pair", l) if l in matrices else l for l in rho_labels]
         ops = [(np.asarray(F).view(_SlotMatrix), [("pair", l), new]) for l, (F, new) in matrices.items()] + list(operands)
         labels = [0, 1] + list(rho_labels) + [l for _, ls in ops for l in ls]
@@ -344,6 +426,9 @@ class StreamedDensities:
         """the transformed density (dims per slot, e.g. K or n_act) of all channels of the sector pair fits into
         CACHED_DENSITY_FRACTION of the cache (contract_transformed), or is not larger than alternative_bytes (the
         size of the result the caller would build instead)"""
+        window = state_window.provider_for(self) if state_window is not None else None
+        if window is not None:
+            return window.transform_fits(name, chg_pair, channel, dims, alternative_bytes)
         if self.memory_budget is None or len(name) < STREAMED_MIN_OPS:
             return self.memory_budget is not None
         bra_sector, ket_sector = (chg_pair[0], channel[0]), (chg_pair[1], channel[1])
@@ -355,10 +440,13 @@ class StreamedDensities:
             return True
         n_channels = self._n_channels.get((name, channel[3], bra_sector, ket_sector, False), CHUNK_CHANNELS_GUESS)
         n_bytes = 8 * len(bra_vecs) * len(ket_vecs) * int(np.prod(dims)) * n_channels
-        return n_bytes <= max(CACHED_DENSITY_FRACTION * self.memory_budget, alternative_bytes)
+        return n_bytes <= max(self._transient_bytes(), alternative_bytes)
 
     def sector_sizes(self, chg_pair, channel):
         """the numbers of bra and ket states of the channel (0, 0 without states)"""
+        window = state_window.provider_for(self) if state_window is not None else None
+        if window is not None:
+            return window.sector_sizes(chg_pair, channel)
         try:
             bra_vecs, ket_vecs = self._sector_states((chg_pair[0], channel[0]), (chg_pair[1], channel[1]), False)
         except KeyError:
@@ -617,7 +705,7 @@ class StreamedDensities:
         if self.memory_budget is None:
             return False
         bra_vecs, ket_vecs = self._sector_states(bra_sector, ket_sector, swapped)
-        return 8 * len(bra_vecs) * len(ket_vecs) * self.n_act ** len(name) > CACHED_DENSITY_FRACTION * self.memory_budget
+        return 8 * len(bra_vecs) * len(ket_vecs) * self.n_act ** len(name) > self._transient_bytes()
 
     def _two_stage(self, name, chg_pair, channel, state_labels, orb_labels, marked, out, swapped):
         """contract_transformed for an active density of a large type: hummr's transformation of the marked slots
@@ -671,7 +759,7 @@ class StreamedDensities:
         data = self.fragment.transformed_contracted_sector(name.count("c"), name.count("a"), channel[3], bra_sector,
                                                            ket_sector, bra_vecs, ket_vecs, mats,
                                                            [l in t_labels for l in orb_labels], T,
-                                                           CACHED_DENSITY_FRACTION * self.memory_budget)
+                                                           self._transient_bytes())
         self._n_channels[(name, channel[3], bra_sector, ket_sector, swapped)] = len(data)
         free_shape = T.shape[len(t_labels):]
         labels_out = list(state_labels) + [new_labels[l] for l in orb_labels if l in matrices] + free
@@ -707,7 +795,7 @@ class StreamedDensities:
             bra_vecs, ket_vecs = self._sector_states(bra_sector, ket_sector, swapped)
             raw = self.fragment.transformed_density_sector(name.count("c"), name.count("a"), channel[3], bra_sector,
                                                            ket_sector, bra_vecs, ket_vecs, matrices,
-                                                           CACHED_DENSITY_FRACTION * self.memory_budget)
+                                                           self._transient_bytes())
             self._n_channels[(name, channel[3], bra_sector, ket_sector, swapped)] = len(raw)
             data = {ch: self._to_cg(name, ch, np.asarray(array)) for ch, array in raw.items()}
             raw = None
@@ -720,7 +808,11 @@ class StreamedDensities:
         return fast_np.transpose_copy(data[channel], [labels.index(l) for l in out])
 
     def _transform_chunk_bytes(self):
-        return CACHED_DENSITY_FRACTION * self.memory_budget if TRANSFORM_CHUNK_BYTES is None else TRANSFORM_CHUNK_BYTES
+        return self._transient_bytes() if TRANSFORM_CHUNK_BYTES is None else TRANSFORM_CHUNK_BYTES
+
+    def _transient_bytes(self):
+        """the size of one transient chunk (see TRANSIENT_CAP_BYTES)"""
+        return min(CACHED_DENSITY_FRACTION * self.memory_budget, TRANSIENT_CAP_BYTES)
 
     def _transformed_chunked(self, name, channel, bra_sector, ket_sector, state_labels, mats, news, others, out,
                              swapped):
@@ -750,7 +842,7 @@ class StreamedDensities:
             chunk = max(1, int(self._transform_chunk_bytes() // (per_bra * n_channels)))
             data = self.fragment.transformed_density_sector(name.count("c"), name.count("a"), channel[3], bra_sector,
                                                             ket_sector, bra_vecs[b0:b0 + chunk], ket_vecs, mats,
-                                                            CACHED_DENSITY_FRACTION * self.memory_budget)
+                                                            self._transient_bytes())
             self._n_channels[sector_key] = len(data)
             for ch in list(data):
                 rho = self._to_cg(name, ch, np.asarray(data.pop(ch)))
@@ -773,7 +865,7 @@ class StreamedDensities:
             # (also within the cache in bytes, at least the newest entry: its channels are requested right after)
             n_bytes = lambda entry: sum(a.nbytes for a in entry[1].values())
             while len(self._chunk_memo) > 1 and (len(self._chunk_memo) > CHUNK_MEMO_SIZE or
-                                                 sum(map(n_bytes, self._chunk_memo.values())) > self.memory_budget):
+                                                 sum(map(n_bytes, self._chunk_memo.values())) > CHUNK_MEMO_FRACTION * self.memory_budget):
                 self._chunk_memo.popitem(last=False)
         return result
 
@@ -799,7 +891,7 @@ class StreamedDensities:
         parts, b0 = {}, 0
         while b0 < len(bra_vecs):
             n_channels = self._n_channels.get(sector_key, CHUNK_CHANNELS_GUESS)
-            chunk = max(1, int(CACHED_DENSITY_FRACTION * self.memory_budget // (per_bra * n_channels)))
+            chunk = max(1, int(self._transient_bytes() // (per_bra * n_channels)))
             data = self.fragment.density_sector(name.count("c"), name.count("a"), channel[3], bra_sector, ket_sector,
                                                 bra_vecs[b0:b0 + chunk], ket_vecs)
             self._n_channels[sector_key] = len(data)
@@ -931,7 +1023,7 @@ class StreamedDensities:
         except KeyError:
             raise KeyError(f"no states for the density {name} between {bra_sector} and {ket_sector}")
         limit = None if self.memory_budget is None else \
-                CACHED_DENSITY_FRACTION * self.memory_budget if KERNEL_CHUNK_BYTES is None else KERNEL_CHUNK_BYTES
+                self._transient_bytes() if KERNEL_CHUNK_BYTES is None else KERNEL_CHUNK_BYTES
         per_ket = 8 * len(bra_vecs) * self.n_act ** (len(name) - 2) * KERNEL_REST_PATHS
         chunk = len(ket_vecs) if limit is None or len(name) < 4 else max(1, int(limit // per_ket))
         if chunk >= len(ket_vecs) and restrict is None and KERNEL_BATCH and len(name) >= BATCH_MIN_OPS:

@@ -18,6 +18,7 @@
 
 from qode.util import struct
 from precontract import precontract
+import state_window
 
 ##########
 # This function does the heavy lifting.  Called by instances of innermost class below.
@@ -92,8 +93,10 @@ class _multiplicities(object):
         self._results = {}
 
     def __getitem__(self, label):
-
-        if label not in self._results:
+        # (the blocks of a state window, see state_window.py, are memoized separately)
+        window = state_window.memo_token()
+        key = label if window is None else (label, window)
+        if key not in self._results:
 
             frag_order = len(self._subsystem)
 
@@ -119,7 +122,7 @@ class _multiplicities(object):
 
             else:
 
-                self._results[label] = None
+                self._results[key] = None
 
                 for term_permutation in terms:
 
@@ -139,12 +142,12 @@ class _multiplicities(object):
                     if (self._bra_det or self._ket_det) and len(result) == 0:
                         continue
 
-                    if self._results[label] is None:
-                        self._results[label] = result
+                    if self._results[key] is None:
+                        self._results[key] = result
                     else:
-                        self._results[label] += result
+                        self._results[key] += result
 
-        return self._results[label]
+        return self._results[key]
     
 class _charges(object):
 

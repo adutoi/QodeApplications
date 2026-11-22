@@ -1,5 +1,6 @@
 """
-Forked workers for the bridge stages (BridgeAssembly.compute, MixedEvaluator.compute), without releasing the GIL.
+Forked workers for the XR matrix builds without releasing the GIL: the dimer terms of get_xr_H (K = 0, also in every
+iteration of the state optimization) and the bridge stages (BridgeAssembly.compute, MixedEvaluator.compute).
 
 The hummr bindings keep the GIL during their calls, so threads inside one process can't overlap the hummr work.  The
 bridge stages instead run in W processes: worker 0 is the calling process, workers 1 ... W-1 are forked from it after
@@ -18,8 +19,9 @@ Memory: the caches built after the fork are per worker, so their limits (precont
 the caches of MixedEvaluator) are divided by W inside every worker (scale_budgets) and restored in worker 0 afterwards.
 What grows with W are the transients of each worker.
 
-Options: XR_BRIDGE_WORKERS (default 1: serial), XR_BRIDGE_WORKER_THREADS (OpenMP/MKL threads per worker, default
-OMP_NUM_THREADS // W, at least 1); or set_workers(n, threads) from run_xr (bridge_workers, bridge_worker_threads).
+Options: XR_WORKERS (default 1: serial), XR_WORKER_THREADS (OpenMP/MKL threads per worker, default
+OMP_NUM_THREADS // W, at least 1); or set_workers(n, threads) from run_xr (workers, worker_threads).  The old names
+XR_BRIDGE_WORKERS / XR_BRIDGE_WORKER_THREADS are still read if the new ones are not set.
 Cu2+/water reduced 2.00 A K1: 8, 16 and 32 threads of one process give the same wall time, so W workers of
 32 / W threads each should scale.
 
@@ -30,8 +32,9 @@ import os, sys, mmap, ctypes, time, traceback, tempfile
 import multiprocessing
 import numpy as np
 
-_workers = int(os.environ.get("XR_BRIDGE_WORKERS", "1") or 1)
-_threads = int(os.environ["XR_BRIDGE_WORKER_THREADS"]) if os.environ.get("XR_BRIDGE_WORKER_THREADS") else None
+_workers = int(os.environ.get("XR_WORKERS") or os.environ.get("XR_BRIDGE_WORKERS") or 1)
+_threads_env = os.environ.get("XR_WORKER_THREADS") or os.environ.get("XR_BRIDGE_WORKER_THREADS")
+_threads = int(_threads_env) if _threads_env else None
 
 # the state of the current parallel region (None outside): the worker index, the shared claim buffer, the lock, the
 # local unit counter
@@ -264,12 +267,17 @@ def scale_budgets(factor):
                 continue
             p.memory_budget = mb * factor
             engine = getattr(getattr(p, "fragment", None), "_engine", None)
+            route = getattr(p, "_sigma_route", None)
             if engine is not None and hasattr(engine, "set_density_cache_limit"):
-                engine.set_density_cache_limit(int(mb * factor))
-            def back(p=p, mb=mb, engine=engine):
+                engine.set_density_cache_limit(streamed.engine_limit(mb * factor))
+            if route is not None:
+                route.apply_limits()    # (its limits follow p.memory_budget; the existing extended / J engines)
+            def back(p=p, mb=mb, engine=engine, route=route):
                 p.memory_budget = mb
                 if engine is not None and hasattr(engine, "set_density_cache_limit"):
-                    engine.set_density_cache_limit(int(mb))
+                    engine.set_density_cache_limit(streamed.engine_limit(mb))
+                if route is not None:
+                    route.apply_limits()
             undo.append(back)
     except ImportError:
         pass
@@ -277,6 +285,30 @@ def scale_budgets(factor):
         for u in reversed(undo):
             u()
     return restore
+
+
+def _remove_tagged_files(tag):
+    """removes the hummr integral container files of this worker (<calc name>.<tag>.*.tmp, see HUMMR_TMP_TAG in
+    run): os._exit skips the destructors that delete them.  Looked for in the working directory and the directories
+    of the hummr inputs of the live density providers"""
+    if not tag:
+        return
+    import glob
+    dirs = {os.getcwd()}
+    try:
+        from hummr_dens import streamed
+        for p in list(streamed.INSTANCES):
+            path = getattr(getattr(p, "fragment", None), "input_file", None)
+            if path:
+                dirs.add(os.path.dirname(os.path.abspath(path)))
+    except ImportError:
+        pass
+    for d in dirs:
+        for f in glob.glob(os.path.join(glob.escape(d), f"*.{tag}.*.tmp")):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
 
 def _save(path, result):
@@ -388,6 +420,10 @@ def run(fn, label, budget_hook=None):
                 os.dup2(log.fileno(), 1); os.dup2(log.fileno(), 2)
                 sys.stdout = os.fdopen(1, "w", buffering=1); sys.stderr = sys.stdout
                 print(f"===== {label}: worker {w} of {W}, {T} threads", flush=True)
+                # (hummr engines created in this worker write their integral container files under a name of their
+                #  own: without RI, the workers otherwise shared <input>.pqrs.tmp etc., and one deleted the file
+                #  another was reading; hummr IntegralContainers, HUMMR_TMP_TAG)
+                os.environ["HUMMR_TMP_TAG"] = f"xrw{w}_{os.getpid()}"
                 _pin(w, T, W, all_threads=False)
                 _set_threads(T, child=True)
                 restore = [scale_budgets(cf)] + ([budget_hook(cf)] if budget_hook else [])
@@ -401,6 +437,7 @@ def run(fn, label, budget_hook=None):
                 traceback.print_exc()
                 sys.stdout.flush()
             finally:
+                _remove_tagged_files(os.environ.get("HUMMR_TMP_TAG"))
                 os._exit(code)
         pids[pid] = w
     # worker 0: this process

@@ -5,7 +5,7 @@ strong pair (the lone pair donation into Cu) with the bridge (K = 1), against FC
 
     python cu2_h2o.py [R] [K]          (default R = 2.0 A, K = 1; results in ./cu2_h2o_R<R>_K<K>/result.json)
 
-Parallel bridge workers (optional): XR_BRIDGE_WORKERS=4 XR_BRIDGE_WORKER_THREADS=8 (32 cores).
+Parallel workers (optional): XR_WORKERS=4 XR_WORKER_THREADS=8 (32 cores), or "workers"/"worker_threads" in spec["run_xr"].
 """
 import os
 import sys

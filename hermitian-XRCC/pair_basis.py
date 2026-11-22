@@ -91,7 +91,14 @@ class _PairProvider(object):
         self.memo, self.memo_bytes = OrderedDict(), 0
         budget = getattr(provider, "memory_budget", None)
         self.memo_limit = None if budget is None else self.MEMO_FRACTION * budget
+    def windowed(self, sector, start, stop):
+        """the same for the bra states start:stop of sector (a state chunk, see state_window.py)"""
+        return _PairProvider(self.provider.windowed(sector, start, stop), self.factor)
     def contract(self, name, chg_pair, channel, rho_labels, operands):
+        import state_window
+        window = state_window.provider_for(self)
+        if window is not None:
+            return window.contract(name, chg_pair, channel, rho_labels, operands)
         key = (name, tuple(chg_pair), tuple(channel))
         if key in self.memo:
             self.memo.move_to_end(key)

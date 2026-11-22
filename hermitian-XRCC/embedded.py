@@ -44,6 +44,7 @@ from diagrams.coupl_fac import diagram_couplings
 from precontract import precontract
 from get_xr_result_spin_adapt import local_sectors
 from XR_term import _multiplicity_block_is_zero
+import state_window
 
 
 class ProbeProvider(StreamedDensities):
@@ -193,35 +194,74 @@ class EmbeddedHamiltonian:
                 if frag_order == 1:
                     trans = [(trans[0][0], trans[1][0])]
                 subsys_chgs = tuple((frag, ((t[0][0], t[1][0]), (t[0][1], t[1][1]))) for frag, t in zip(subsystem, trans))
-                for label in labels:
-                    diagram = catalog.catalog[frag_order][label]
-                    if diagram.permutations is None:
-                        continue
-                    for phase, permutation in diagram.permutations:
-                        X = frag_resolve(info, subsys_chgs, permutation)
-                        if not all(X.Dchg[m] == Dchg for m, Dchg in enumerate(diagram.Dchgs)):
+                # (the other fragment's bra states in state chunks if the intermediates of the transition are too
+                #  large, see state_window.py; the K tensors themselves are stored whole)
+                for self._b_offset in self._b_chunks(frag_order, trans, catalog, labels, info):
+                    for label in labels:
+                        diagram = catalog.catalog[frag_order][label]
+                        if diagram.permutations is None:
                             continue
-                        couplings = diagram_couplings(info, X, label, len(subsys_chgs))
-                        m_a = permutation.index(subsystem.index(a))
-                        for prefactor, channels in couplings:
-                            Xk = X if channels is None else X.with_channels(channels)
-                            self.probe.calls = []
-                            if label == "u100":
-                                # special diagram (density of the permuted fragment 0, overlap of fragment 1)
-                                res = np.asarray(raw(Xk.ca0pq_U1pq(0, 1)))
-                                if m_a == 1:    # fragment a only enters by its overlap <p|x>
-                                    self._add_overlap(phase * prefactor * res, trans)
-                                    continue
-                                value = np.einsum("ij,kl->ikjl", res, np.asarray(Xk.overlap[1]))
-                            else:
-                                value = diagram.contraction(Xk)
-                            if value is None or (isinstance(value, list) and len(value) == 0):
+                        for phase, permutation in diagram.permutations:
+                            X = frag_resolve(info, subsys_chgs, permutation)
+                            if not all(X.Dchg[m] == Dchg for m, Dchg in enumerate(diagram.Dchgs)):
                                 continue
-                            if len(self.probe.calls) != 1:
-                                raise RuntimeError(f"diagram {label}: expected one density of fragment {a}, "
-                                                   f"found {len(self.probe.calls)}")
-                            value = phase * prefactor * np.asarray(value)
-                            self._add(value, frag_order, m_a, trans, self.probe.calls[0])
+                            couplings = diagram_couplings(info, X, label, len(subsys_chgs))
+                            m_a = permutation.index(subsystem.index(a))
+                            for prefactor, channels in couplings:
+                                Xk = X if channels is None else X.with_channels(channels)
+                                self.probe.calls = []
+                                if label == "u100":
+                                    # special diagram (density of the permuted fragment 0, overlap of fragment 1)
+                                    res = np.asarray(raw(Xk.ca0pq_U1pq(0, 1)))
+                                    if m_a == 1:    # fragment a only enters by its overlap <p|x>
+                                        self._add_overlap(phase * prefactor * res, trans)
+                                        continue
+                                    value = np.einsum("ij,kl->ikjl", res, np.asarray(Xk.overlap[1]))
+                                else:
+                                    value = diagram.contraction(Xk)
+                                if value is None or (isinstance(value, list) and len(value) == 0):
+                                    continue
+                                if len(self.probe.calls) != 1:
+                                    raise RuntimeError(f"diagram {label}: expected one density of fragment {a}, "
+                                                       f"found {len(self.probe.calls)}")
+                                value = phase * prefactor * np.asarray(value)
+                                self._add(value, frag_order, m_a, trans, self.probe.calls[0])
+                self._b_offset = 0
+
+    def _b_chunks(self, frag_order, trans, catalog, labels, info):
+        """the offsets of the state chunks of the other fragment's bra states for a dimer transition (one chunk at 0
+        if the estimated intermediates fit state_window.chunk_bytes()), the window of each chunk active while the
+        caller evaluates it"""
+        if frag_order == 1 or state_window.chunk_bytes() is None:
+            yield 0
+            return
+        b = self.b
+        rho_b = info.densities[b]
+        (b_bra, b_ket) = trans[b]
+        n_rows = rho_b['n_states_bra'][b_bra[0]][b_bra[1]]
+        k = 0
+        for label in labels:
+            diagram = catalog.catalog[frag_order][label]
+            if diagram.permutations is not None:
+                k = max(k, state_window.max_orbital_indices(diagram.contraction))
+        est = state_window.estimate(n_rows, rho_b['n_states'][b_ket[0]][b_ket[1]], state_window.n_orbitals(rho_b), k)
+        if state_window.PEAK_FACTOR * est <= state_window.chunk_bytes() or n_rows < 2:
+            yield 0
+            return
+        per_row, start = est / n_rows, 0
+        state_window.STATS["chunked"] += 1
+        while start < n_rows:
+            stop = start + state_window.rows_per_chunk(n_rows - start, per_row)
+            w = state_window.activate(rho_b, b, b_bra, start, stop)
+            try:
+                yield start
+            finally:
+                state_window.deactivate(w)
+            state_window.STATS["chunks"] += 1
+            if w.peak > 0:
+                per_row = w.peak / (stop - start)
+            start = stop
+        state_window.release_clones()
 
     def _add(self, value, frag_order, m_a, trans, terms):
         n = self.fragment.n_act
@@ -243,7 +283,9 @@ class EmbeddedHamiltonian:
             key = ((name, chg_pair, channel, swapped), a_bra, a_ket, b_ket)
             if key not in self.dimer:
                 self.dimer[key] = np.zeros((n,) * k + (self.dim_b, T.shape[-1]))
-            self.dimer[key][..., self.cols[b_bra], :] += T
+            rows = self.cols[b_bra]
+            start = rows.start + getattr(self, "_b_offset", 0)    # (a state chunk of b_bra, see _b_chunks)
+            self.dimer[key][..., start:start + T.shape[-2], :] += T
 
     def _add_overlap(self, value, trans):
         """dimer term in which fragment a only enters by its overlap: value[b, b'] (the other fragment's piece)"""
@@ -254,7 +296,8 @@ class EmbeddedHamiltonian:
         key = (("", (a_bra[0], a_bra[0]), ("overlap", a_bra[1]), False), a_bra, a_ket, b_ket)
         if key not in self.dimer:
             self.dimer[key] = np.zeros((self.dim_b, value.shape[1]))
-        self.dimer[key][self.cols[b_bra], :] += value
+        start = self.cols[b_bra].start + getattr(self, "_b_offset", 0)    # (a state chunk of b_bra, see _b_chunks)
+        self.dimer[key][start:start + value.shape[0], :] += value
 
     def _open(self, term, trial, T, diagonal, transpose=False):
         """sigma of one native term: open bra (native bra = A's bra CSFs) or open ket (swapped: native ket), for

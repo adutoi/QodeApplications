@@ -18,6 +18,8 @@
 
 import heap
 import numpy
+import state_window
+import precontract as _precontract
 import os as _os
 import time as _time
 
@@ -110,7 +112,7 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
     n_frag = len(m)
     # (spin-orbital fragment states have the multiplicity None)
     n_states_i = [
-        rho[m[x]]['n_states_bra'][chg_i][mult_i]
+        state_window.n_bra(rho[m[x]], chg_i, mult_i)    # (the bra states of a state window, see state_window.py)
         for x,((chg_i,mult_i), _) in enumerate(subsys_transitions)
     ]
 
@@ -204,7 +206,7 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                             subscripts = ["".join(bra_l[f] for f in frags) + "".join(ket_l[f] for f in frags)]
                             for x, ((chg_x, mult_x), _) in enumerate(subsys_transitions):
                                 if x not in frags:
-                                    operands.append(numpy.asarray(rho[m[x]]['overlap'][chg_x][mult_x]))
+                                    operands.append(numpy.asarray(state_window.overlap(rho[m[x]], chg_x, mult_x)))
                                     subscripts.append(bra_l[x] + ket_l[x])
                             block += numpy.einsum(",".join(subscripts) + "->" + "".join(bra_l + ket_l), *operands)
                             if DIAGRAM_PROFILE is not None:
@@ -240,6 +242,142 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                         block = block.reshape(numpy.prod(n_states_i), numpy.prod(n_states_j))
                     result += block
     recursive_looper(loops, kernel)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# State chunks (state_window.py): a sector block whose largest intermediate (estimated from the numbers of states and
+# orbitals and the orbital indices of its diagrams) would exceed state_window.chunk_bytes() is evaluated over ranges of
+# the bra states of one fragment: the one with the larger estimate.  The other fragment's intermediates are formed
+# once, at the first chunk, and pinned in the caches of precontract until the block is done, since every chunk
+# requests them again.  The partition of a fragment transition is kept (_partitions), so that a chunk recurs with the
+# same rows in the next block of the transition and finds its intermediates; it is refined from the largest
+# intermediate measured in a chunk (state_window.note).
+# ---------------------------------------------------------------------------------------------------------------------
+_partitions = {}    # (fragment, bra sector, ket sector, orbital indices) -> bytes per bra state (measured or estimated)
+_block_orbs = {}    # (id(op_blocks), labels) -> largest number of orbital indices of an intermediate
+
+def _orbital_indices(terms_list):
+    k = 0
+    for blocks_t, diagrams_t in terms_list:
+        key = (id(blocks_t), tuple((fo, tuple(labels)) for fo, labels in sorted(diagrams_t.items())))
+        if key not in _block_orbs:
+            _block_orbs[key] = state_window.block_orbital_indices(blocks_t, diagrams_t)
+        k = max(k, _block_orbs[key])
+    return k
+
+def _chunk_plan(terms_list, rhos, subsys_indices, subsys_transitions):
+    """None (the block is evaluated whole) or (position c of the chunked fragment, bytes per bra state, the estimate
+    of the other fragments' intermediates, the partition key, outer); outer: None, or for a dimer block whose other
+    fragment is too large to be evaluated whole as well (PEAK_FACTOR times its estimate above OUTER_FRACTION of the
+    threshold) (its position, bytes per bra state, partition key): its bra states are chunked as well (outer loop)"""
+    if state_window.chunk_bytes() is None:
+        return None
+    k = _orbital_indices(terms_list)
+    est = []
+    for rho, ((chg_i, mult_i), (chg_j, mult_j)) in zip(rhos, subsys_transitions):
+        est.append(state_window.estimate(rho['n_states_bra'][chg_i][mult_i], rho['n_states'][chg_j][mult_j],
+                                         state_window.n_orbitals(rho), k))
+    state_window.STATS["blocks"] += 1
+    if state_window.PEAK_FACTOR * sum(est) <= state_window.chunk_bytes():
+        return None
+    def rows_and_key(x):
+        (chg_i, mult_i), (chg_j, mult_j) = subsys_transitions[x]
+        n = rhos[x]['n_states_bra'][chg_i][mult_i]
+        key = (subsys_indices[x], (chg_i, mult_i), (chg_j, mult_j), k)
+        return n, key, _partitions.get(key, est[x] / max(n, 1))
+    c = int(numpy.argmax(est))
+    n_rows, key, per_row = rows_and_key(c)
+    if n_rows < 2:
+        return None
+    other = sum(est) - est[c]
+    outer = None
+    if len(rhos) == 2:
+        o = 1 - c
+        n_o, key_o, per_row_o = rows_and_key(o)
+        if n_o >= 2 and state_window.PEAK_FACTOR * n_o * per_row_o > OUTER_FRACTION * state_window.chunk_bytes():
+            outer = (o, per_row_o, key_o)
+    return c, per_row, other, key, outer
+
+# (two-sided chunks: the share of the threshold for PEAK_FACTOR times the intermediates of the outer fragment's chunk;
+#  Be2 cc-pVTZ 3.0 A K = 2 bridge, sectors (0, 1) of 58 states on both fragments: the intermediate of the unchunked
+#  fragment of the order-2 diagram s01s01v1100 alone was 22 GB, an out-of-memory kill at 90 GB with one-sided chunks)
+OUTER_FRACTION = 0.5
+
+def _evaluate_chunked(evaluate, result, plan, rhos, subsys_indices, subsys_transitions):
+    """evaluate(sub_result) over the state chunks of plan (see _chunk_plan); result rows: i_0 * n_1 + i_1"""
+    c, per_row, other, key, outer = plan
+    n_b = [rho['n_states_bra'][sec[0][0]][sec[0][1]] for rho, sec in zip(rhos, subsys_transitions)]
+    if outer is None:
+        # the other fragments whole, their intermediates pinned for all chunks
+        others = [x for x in range(len(rhos)) if x != c]
+        pins = [(subsys_indices[x], tuple(subsys_transitions[x])) for x in others]
+        for pin in pins:
+            _precontract.pin(*pin)
+        state_window.STATS["chunked"] += 1
+        try:
+            _inner_chunks(evaluate, result, c, per_row, other, key, rhos, subsys_indices, subsys_transitions, n_b,
+                          [range(n) for n in n_b])
+        finally:
+            for pin in pins:
+                _precontract.unpin(*pin)
+        return
+    # two-sided: the outer fragment o in chunks as well, the intermediates of its chunk pinned for the inner chunks
+    # of c and dropped after them
+    o, per_row_o, key_o = outer
+    bra_o = subsys_transitions[o][0]
+    pin = (subsys_indices[o], tuple(subsys_transitions[o]))
+    state_window.STATS["chunked"] += 1
+    state_window.STATS["two-sided"] = state_window.STATS.get("two-sided", 0) + 1
+    start_o = 0
+    while start_o < n_b[o]:
+        rows_o = int(max(1, (OUTER_FRACTION * state_window.chunk_bytes()) // (state_window.PEAK_FACTOR * per_row_o)))
+        stop_o = min(n_b[o], start_o + rows_o)
+        w_o = state_window.activate(rhos[o], subsys_indices[o], bra_o, start_o, stop_o)
+        _precontract.pin(*pin)
+        try:
+            ranges = [range(n) for n in n_b]
+            ranges[o] = range(start_o, stop_o)
+            _inner_chunks(evaluate, result, c, per_row, per_row_o * (stop_o - start_o), key, rhos, subsys_indices,
+                          subsys_transitions, n_b, ranges)
+        finally:
+            _precontract.unpin(*pin)
+            _precontract.release_window(subsys_indices[o], w_o.token)
+            state_window.deactivate(w_o)
+        state_window.STATS["outer chunks"] = state_window.STATS.get("outer chunks", 0) + 1
+        if w_o.peak > 0:
+            per_row_o = max(per_row_o if key_o in _partitions else 0.0, w_o.peak / (stop_o - start_o))
+            _partitions[key_o] = per_row_o
+        start_o = stop_o
+
+def _inner_chunks(evaluate, result, c, per_row, other, key, rhos, subsys_indices, subsys_transitions, n_b, ranges):
+    """evaluate over the chunks of the bra states of fragment c, the other fragments restricted to ranges (their bra
+    states in the active windows, all of them otherwise); the rows of a chunk added into result"""
+    bra_sec = subsys_transitions[c][0]
+    n_rows = n_b[c]
+    start = 0
+    while start < n_rows:
+        stop = start + state_window.rows_per_chunk(n_rows - start, per_row, other)
+        w = state_window.activate(rhos[c], subsys_indices[c], bra_sec, start, stop)
+        try:
+            sub = list(ranges)
+            sub[c] = range(start, stop)
+            if c == 0 and all(len(r) == n for r, n in zip(sub[1:], n_b[1:])):
+                # (a contiguous range of rows: evaluated in place)
+                n_rest = int(numpy.prod(n_b[1:]))
+                evaluate(result[start * n_rest:stop * n_rest, :])
+            else:
+                part = numpy.zeros((int(numpy.prod([len(r) for r in sub])), result.shape[1]))
+                evaluate(part)
+                grids = numpy.meshgrid(*[numpy.asarray(r) for r in sub], indexing="ij")
+                rows = numpy.ravel_multi_index(grids, n_b).ravel()
+                result[rows, :] += part
+        finally:
+            state_window.deactivate(w)
+        state_window.STATS["chunks"] += 1
+        # (the largest intermediate of the chunk sizes the following chunks, and those of the next blocks)
+        if w.peak > 0:
+            per_row = max(per_row if key in _partitions else 0.0, w.peak / (stop - start))
+            _partitions[key] = per_row
+        start = stop
 
 def monomer_matrix(
     op_blocks,
@@ -299,18 +437,24 @@ def monomer_matrix(
                 Jbeg = Jend
                 continue
 
-            for frag_order in active_diagrams:
+            def evaluate(res):
+                for frag_order in active_diagrams:
 
-                _evaluate_block(
-                    result,
-                    op_blocks,
-                    frag_order,
-                    active_diagrams[frag_order],
-                    (subsys_index,),
-                    subsys_transitions,
-                    timings,
-                    apply_target_multiplicity_filter=False,
-                )
+                    _evaluate_block(
+                        res,
+                        op_blocks,
+                        frag_order,
+                        active_diagrams[frag_order],
+                        (subsys_index,),
+                        subsys_transitions,
+                        timings,
+                        apply_target_multiplicity_filter=False,
+                    )
+            plan = _chunk_plan([(op_blocks, active_diagrams)], [rho], (subsys_index,), subsys_transitions)
+            if plan is None:
+                evaluate(result)
+            else:
+                _evaluate_chunked(evaluate, result, plan, [rho], (subsys_index,), subsys_transitions)
 
             #if numpy.linalg.norm(result) > 1e-6:
             #    print(subsys_index, subsys_transitions, result)
@@ -449,20 +593,28 @@ def dimer_matrix(
                         (bra_sec2, ket_sec2),
                     ]
 
-                    for blocks_t, diagrams_t in terms_list:
-                        for frag_order in diagrams_t:
+                    def evaluate(res):
+                        for blocks_t, diagrams_t in terms_list:
+                            for frag_order in diagrams_t:
 
-                            _evaluate_block(
-                                result,
-                                blocks_t,
-                                frag_order,
-                                diagrams_t[frag_order],
-                                subsys_indices,
-                                subsys_transitions,
-                                timings,
-                                bra_det=bra_det,
-                                ket_det=ket_det,
-                            )
+                                _evaluate_block(
+                                    res,
+                                    blocks_t,
+                                    frag_order,
+                                    diagrams_t[frag_order],
+                                    subsys_indices,
+                                    subsys_transitions,
+                                    timings,
+                                    bra_det=bra_det,
+                                    ket_det=ket_det,
+                                )
+                    # (state chunks of a block with too large intermediates, see _chunk_plan)
+                    plan = None if (bra_det or ket_det) else \
+                        _chunk_plan(terms_list, (rho1, rho2), subsys_indices, subsys_transitions)
+                    if plan is None:
+                        evaluate(result)
+                    else:
+                        _evaluate_chunked(evaluate, result, plan, (rho1, rho2), subsys_indices, subsys_transitions)
                     if sink is not None:
                         if symmetric and Ibeg == Jbeg:
                             result = numpy.triu(result) + numpy.triu(result, 1).T
@@ -476,6 +628,7 @@ def dimer_matrix(
             if releases:
                 heap.trim()    # (the freed intermediates back to the system, see heap.py)
 
+    state_window.release_clones()
     if bridge_parallel is not None:
         bridge_parallel.unit_stop()
         _unit_call[0] += 1

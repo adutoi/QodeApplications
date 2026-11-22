@@ -62,7 +62,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
            overlap_max_cycles=4, leakage_metric_order=None, leakage_pair_thresh=None, metric_pair_thresh=None,
            leakage_v_thresh={2: 1e-5}, leakage_pair_slots=2.5, pair_rotation=False, bridge_strong="auto", bridge_out=None,
            bridge_mode="factorized", bridge_pair_thresh=None, bridge_closure_thresh=1e-8,
-           bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=1e-4, bridge_s_thresh=None, transform_chunks=False, target_weights=None, eval_states=None,
+           bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=1e-4, bridge_s_thresh=None, bridge_root_following=True, transform_chunks=False, state_chunks=False, target_weights=None, eval_states=None,
            fold_core=True, integrals="ri", aux_basis="hummr"):
     """
     fold_core:             the frozen core orbitals of both fragments are orthonormalized jointly and folded into the
@@ -179,7 +179,9 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     bridge_out:            optional file (.npz) for the order-resolved matrices of the bridge (S, H_weak, H_strong, H_mixed;
                            with bridge_mode "glued" or "both" also S_A, H_A) of the singlet product states of the final
                            states (bridge_assembly.py), with their labels (sector A, i_A, sector B, i_B).  The energies
-                           E(n) are the lowest real eigenvalues of S_n^-1 H_n of the factorized matrices
+                           E(n) are real eigenvalues of S_n^-1 H_n of the factorized matrices (bridge_root_following:
+                           True, the default, the roots of the largest weight of the XR[0] target vectors, see
+                           bridge_assembly.bridge_energies; False the lowest ones)
     bridge_mode:           "glued" (T_B on the bra, one rectangular XR build of all terms, bridge_assembly.GluedAssembly: S_A,
                            H_A), "factorized" (bridge tables x weak dimer terms, BridgeAssembly and bridge_mixed.
                            MixedEvaluator: S, H_weak, H_strong, H_mixed) or "both"
@@ -205,6 +207,14 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                            contracted right away (hummr_dens.streamed.TRANSFORM_CHUNKS), instead of all channels of a
                            sector pair at once (False; then the fallback over all orbitals if they do not fit: Be2 cc-pVTZ
                            bridge, 40 x 40 weak states, 1 GB per channel, out of memory at 25 GB)
+    state_chunks:         the XR blocks of a large sector pair evaluated over chunks of the bra states (hermitian-XRCC/
+                           state_window.py, two-sided if both fragments are large): False (default, off), True (blocks
+                           with more than a quarter of the memory budget of intermediates) or the threshold in GB;
+                           XR_STATE_CHUNK_GB overrides it.  Only for the extreme cases that do not fit otherwise: Be2
+                           cc-pVTZ bridge (budget 20 GB), K = 1 3.5 A 57 -> 74 GB peak and 81 -> 104 min with one-sided
+                           chunks; K = 2 3.0 A out of memory at 90 GB without and with one-sided chunks, two-sided at
+                           38 GB but stopped after 10 h in the first weak build (windows of 1 x 2 states; a larger
+                           threshold gives far fewer chunks, see state_window.py)
     n_init_states:        number of (lowest) hummr roots per (chg, mult) sector used as initial guess
     pool:                  "roots": the remaining ones of n_pool_roots hummr roots per sector serve as pool of additional
                                     states for the solver (instead of the state screening)
@@ -298,6 +308,8 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         raise ValueError(f"unknown pool {pool!r}")
     import hummr_dens.streamed as streamed_module
     streamed_module.TRANSFORM_CHUNKS = transform_chunks
+    import state_window
+    state_window.configure(state_chunks)
     tensornet.initialize_timer()
     tensornet.tensorly_backend.initialize_timer()
 
@@ -526,7 +538,10 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         precontract_module.set_large_cache_limit(0)
         precontract_module.set_large_cache_limit(limit)
         fragment._engine.set_density_cache_limit(0)
-        fragment._engine.set_density_cache_limit(int(apply_memory_budget(budget) / 2))
+        from get_xr_result_spin_adapt import hummr_engine_count
+        from hummr_dens.streamed import engine_limit
+        P = apply_memory_budget(budget, n_engines=hummr_engine_count(dens_builder, list(dens_builder.engine.fragments)))
+        fragment._engine.set_density_cache_limit(engine_limit(P / 2))
         precontract_module.set_large_cache_limit(limit)    # (apply_memory_budget sets it as well)
         gc.collect()
         memory_report("release_xr_caches", [fragment], trim=True)
@@ -731,16 +746,19 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             np.savez(bridge_out, **out, products=np.array([(kA[0], kA[1], iA, kB[0], kB[1], iB) for kA, iA, kB, iB in products]))
             print(f"bridge matrices (weak orders 0 ... {nmax_b}) of {len(products)} singlet product states written to {bridge_out}")
         if "H_mixed" in out:
-            # E(n): the lowest real eigenvalues of S_n^-1 H_n (the target roots), S_n and H_n summed up to the weak order n
+            # E(n): the real eigenvalues of S_n^-1 H_n of the target roots, S_n and H_n summed up to the weak order n, by default
+            # with root following (bridge_assembly.bridge_energies; the screened and leakage-metric variants: the lowest roots)
             H = out["H_weak"] + out["H_strong"] + out["H_mixed"]
             roots_b = [eval_states] if np.ndim(eval_states) == 0 else list(eval_states)
             def lowest_roots(w):
                 w = np.sort(w[np.abs(w.imag) < 1e-8].real)
                 E = np.array([w[k] if k < len(w) else np.nan for k in roots_b]) + E_nuc
                 return E if np.ndim(eval_states) else E[0]
+            from bridge_assembly import bridge_energies
+            E_roots, _ = bridge_energies(out["S"], H, roots_b, root_following=bridge_root_following)
             for n in range(len(H)):
                 S_n, H_n = out["S"][:n + 1].sum(0), H[:n + 1].sum(0)
-                bridge_en[n] = lowest_roots(np.linalg.eigvals(np.linalg.solve(S_n, H_n)))
+                bridge_en[n] = (E_roots[n] + E_nuc) if np.ndim(eval_states) else E_roots[n][0] + E_nuc
                 s_ev, s_U = np.linalg.eigh((S_n + S_n.T) / 2)
                 print(f"final bridge (K = {bridge_strong}) XR[{n}] energy: {bridge_en[n]}  (S: lowest eigenvalues "
                       f"{np.array2string(s_ev[:3], precision=3)}, {int((s_ev <= 0).sum())} not positive)")

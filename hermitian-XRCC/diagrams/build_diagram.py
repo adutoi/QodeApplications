@@ -21,6 +21,7 @@ from qode.util.dynamic_array import dynamic_array
 from .coupl_fac import diagram_couplings
 from .fold_pairs import fold_proxy
 from .pair_slots import pair_proxy
+import state_window
 
 ####
 # In this file is all the book keeping stuff for getting the right arrays to the diagram contraction
@@ -355,8 +356,7 @@ def _n_states_array(densities, subsys_chgs, n_frag):
         mult_i, mult_j = mults[index]
         frag = densities[subsystem[index]]
         n_states = frag["n_states"]
-        n_states_bra = frag["n_states_bra"]
-        return (n_states_bra[chg_i][mult_i], n_states[chg_j][mult_j])
+        return (state_window.n_bra(frag, chg_i, mult_i), n_states[chg_j][mult_j])
     return dynamic_array(_rule, [range(n_frag)])
 
 def _overlap_array(densities, subsys_chgs, n_frag):
@@ -373,11 +373,11 @@ def _overlap_array(densities, subsys_chgs, n_frag):
             return None
         frag = densities[subsystem[index]]
         if "overlap" in frag:
-            return frag["overlap"][chg_i][mult_i]
+            return state_window.overlap(frag, chg_i, mult_i)
         n_bra, n_ket = frag["n_states_bra"][chg_i][mult_i], frag["n_states"][chg_j][mult_j]
         if n_bra != n_ket:
             raise ValueError("the overlap of different bra and ket state sets is required")
-        return numpy.eye(n_ket)
+        return state_window.overlap(frag, chg_i, mult_i, default=numpy.eye(n_ket))
     return dynamic_array(_rule, [range(n_frag)])
 
 class density_view(object):
@@ -444,6 +444,7 @@ def _density_array(densities, label, subsys_chgs, n_frag):
         try:
             #print(f"dens for {index, label, charges[index], mults[index]}")
             rho = resolve_density(by_type[charges[index]], mults[index], label)    # charges/mults[index] is the bra and ket charge
+            rho = state_window.density(densities[index], charges[index], mults[index], rho)
         except KeyError:
             print(f"key error for ind {index} label {label[:-1]} charg {charges[index]} mult {mults[index][:5]}")
             rho = None    # eventually return an object whose __getitem__ member reports exactly what is missing (in case access is attempted)

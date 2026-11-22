@@ -22,6 +22,7 @@ import tensorly
 from qode.util.dynamic_array import dynamic_array, cached
 from qode.math.tensornet     import evaluate, raw, tl_tensor
 from diagrams.build_diagram  import resolve_density
+import state_window
 from hummr_dens.streamed     import StreamedDensityType
 
 # pre-contracted intermediates with at most this many orbital indices (besides the bra and ket state indices) are
@@ -39,8 +40,12 @@ _large_bytes = 0
 # growing without bound to an out-of-memory kill)
 SMALL_UNBOUNDED_BYTES = 1 << 20
 SMALL_CACHE_BYTES = 1 << 30
-_small = OrderedDict()    # (id(storage), indices) -> (storage, bytes)
+_small = OrderedDict()    # (id(storage), indices) -> (storage, bytes, fragment, transition)
 _small_bytes = 0
+# (fragment, transition) whose cached intermediates are not evicted (pin / unpin): the unchunked fragment of a block
+# evaluated in state chunks (XR_term, state_window.py), whose intermediates every chunk requests again
+_pinned = set()
+PIN_STATS = {"dropped": 0}    # (pinned intermediates dropped beyond _pin_extra)
 _unbounded_bytes = 0      # (diagnostics: bytes of the cached intermediates at most SMALL_UNBOUNDED_BYTES, ever stored)
 _unbounded_count = 0
 
@@ -50,10 +55,29 @@ def set_small_cache_limit(n_bytes):
     SMALL_CACHE_BYTES = int(n_bytes)
     _trim_small()
 
+def _pin_extra():
+    """the bytes the pinned intermediates may hold beyond the cache limits: the transient bytes of a state chunk (the
+    estimate of the pinned intermediates can be far too low: Be2 cc-pVTZ 3.0 A K = 2 bridge, 2.5 GB estimated, 29 GB
+    pinned); beyond, the pinned ones are dropped as well, least recently used first, and recomputed when requested"""
+    return state_window.chunk_bytes() or 0
+
 def _trim_small():
     global _small_bytes
+    if _pinned:
+        for key in [k for k, (_, _, f, t) in _small.items() if (f, t) not in _pinned]:
+            if _small_bytes <= SMALL_CACHE_BYTES:
+                break
+            storage, n_bytes, _, _ = _small.pop(key)
+            storage.pop(key[1], None)
+            _small_bytes -= n_bytes
+        while _small and _small_bytes > SMALL_CACHE_BYTES + _pin_extra():
+            key, (storage, n_bytes, _, _) = _small.popitem(last=False)
+            storage.pop(key[1], None)
+            _small_bytes -= n_bytes
+            PIN_STATS["dropped"] += 1
+        return
     while _small and _small_bytes > SMALL_CACHE_BYTES:
-        key, (storage, n_bytes) = _small.popitem(last=False)
+        key, (storage, n_bytes, _, _) = _small.popitem(last=False)
         storage.pop(key[1], None)
         _small_bytes -= n_bytes
 
@@ -70,8 +94,38 @@ def _remove_large(key):
     _large_bytes -= n_bytes
 
 def _trim_large():
+    if _pinned:
+        for key in [k for k, (_, _, _, f, t) in _large.items() if (f, t) not in _pinned]:
+            if _large_bytes <= LARGE_CACHE_BYTES:
+                break
+            _remove_large(key)
+        while _large and _large_bytes > LARGE_CACHE_BYTES + _pin_extra():
+            _remove_large(next(iter(_large)))
+            PIN_STATS["dropped"] += 1
+        return
     while _large and _large_bytes > LARGE_CACHE_BYTES:
         _remove_large(next(iter(_large)))
+
+def pin(fragment, transition):
+    """keeps the cached intermediates of the density of fragment for transition ((chg_i, mult_i), (chg_j, mult_j))
+    beyond the cache limits until unpin"""
+    _pinned.add((fragment, transition))
+
+def unpin(fragment, transition):
+    _pinned.discard((fragment, transition))
+    _trim_large()
+    _trim_small()
+
+def release_window(fragment, token):
+    """drops the cached intermediates of the density of fragment for the state window token (state_window.Window.token:
+    the last element of their indices, see cached_if_small), when the window is done"""
+    global _small_bytes
+    for key in [k for k, (_, _, _, f, _) in _large.items() if f == fragment and k[1] and k[1][-1] == token]:
+        _remove_large(key)
+    for key in [k for k, (_, _, f, _) in _small.items() if f == fragment and k[1] and k[1][-1] == token]:
+        storage, n_bytes, _, _ = _small.pop(key)
+        storage.pop(key[1], None)
+        _small_bytes -= n_bytes
 
 def release_large(owner, fragment, transition):
     """drops the large intermediates of the density of fragment for the transition ((chg_i, mult_i), (chg_j, mult_j))"""
@@ -99,13 +153,17 @@ class cached_if_small(object):
         self.owner, self.fragment = owner, fragment
     def __call__(self, *indices):
         global _large_bytes, _small_bytes, _unbounded_bytes, _unbounded_count
-        if indices in self.storage:
-            key = (id(self.storage), indices)
+        # (with a state window on the fragment, its results are those of the window's bra states: stored under the
+        #  indices extended by the window, see state_window.py)
+        window = state_window.cache_token(self.fragment) if self.fragment is not None else None
+        skey = indices if window is None else indices + (window,)
+        if skey in self.storage:
+            key = (id(self.storage), skey)
             if key in _large:
                 _large.move_to_end(key)
             elif key in _small:
                 _small.move_to_end(key)
-            return self.storage[indices]
+            return self.storage[skey]
         if PRECON_STATS:
             t0 = _time.time()
         result = self.rule(*indices)
@@ -117,11 +175,14 @@ class cached_if_small(object):
             _seen.add((id(self.owner), self.label, self.fragment, indices))
             v[0] += 1; v[1] += rep; v[2] += nb; v[3] += nb * rep; v[4] += dt; v[5] += dt * rep
             if nb > 8 * int(numpy.prod(v[6] or (0,))): v[6] = tuple(result.shape)
+        if window is not None and result is not None:
+            state_window.note(self.fragment, 8 * int(numpy.prod(result.shape)))
+        transition = ((indices[0], indices[2]), (indices[1], indices[3])) if len(indices) >= 4 else None
         if result is None or len(result.shape) - 2 <= MAX_CACHED_ORB_INDICES:
-            self.storage[indices] = result
+            self.storage[skey] = result
             n_bytes = 0 if result is None else 8 * int(numpy.prod(result.shape))
             if n_bytes > SMALL_UNBOUNDED_BYTES:
-                _small[(id(self.storage), indices)] = (self.storage, n_bytes)
+                _small[(id(self.storage), skey)] = (self.storage, n_bytes, self.fragment, transition)
                 _small_bytes += n_bytes
                 _trim_small()
             else:
@@ -129,11 +190,10 @@ class cached_if_small(object):
                 _unbounded_count += 1
         elif self.owner is not None and LARGE_CACHE_BYTES > 0:
             # indices: (chg_i, chg_j, mult_bra, mult_ket, rank2, restr_ca, path, views)
-            key = (id(self.storage), indices)
+            key = (id(self.storage), skey)
             n_bytes = 8 * int(numpy.prod(result.shape))
-            self.storage[indices] = result
-            _large[key] = (self.storage, n_bytes, self.owner, self.fragment,
-                           ((indices[0], indices[2]), (indices[1], indices[3])))
+            self.storage[skey] = result
+            _large[key] = (self.storage, n_bytes, self.owner, self.fragment, transition)
             _large_bytes += n_bytes
             _trim_large()
         return result
@@ -209,6 +269,7 @@ def precontract(densities, integrals, timings):
                         return result
                     try:
                         rho = resolve_density(densities_m[rho_type][chg_i,chg_j], channel, label)
+                        rho = state_window.density(densities_m, (chg_i, chg_j), channel, rho)
                     except KeyError as err:
                         raise RuntimeError(f"missing density {rho_type} for charges {(chg_i,chg_j)} and channel {channel[:5]}: {err}")
                     timings.start()

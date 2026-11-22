@@ -329,7 +329,7 @@ class BridgeAssembly(object):
             if n_core is not None:
                 out["H_strong"] = [np.zeros((n, n)) for _ in range(self.nmax + 1)]
                 strong_table = self.strong_table(n_core, n_act)
-        # (bridge_parallel: the loop in forked workers if XR_BRIDGE_WORKERS > 1, the transitions of the first
+        # (bridge_parallel: the loop in forked workers if XR_WORKERS > 1, the transitions of the first
         #  fragment in XR_term.dimer_matrix shared among them, their parts of out summed)
         def body():
             for S2w in sorted({key[0] for _, key, _, _, _, _ in expansion}):
@@ -957,3 +957,67 @@ def bridge_overlap_check(S, xr_orders, max_order=None):
                   f"{abs(low - ref) / abs(ref):.0%} from the one at order {max_order} ({ref:.5f}), the weak overlap expansion "
                   f"is not converged at XR[{n}]")
     return spectra
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the bridge energies E(n) with root following
+# ---------------------------------------------------------------------------------------------------------------------
+
+def bridge_energies(S, H, roots, root_following=True, verbose=True):
+    """
+    E(n) of the bridge for the weak orders n = 0 ... len(H) - 1: the real eigenvalues of S_n^-1 H_n (S_n, H_n the sums of
+    S[k], H[k] up to k = n) of the target roots (indices, 0 the ground state).
+    root_following False: the roots in the ordering of the real eigenvalues (the lowest ones).
+    root_following True (default): the target roots of n = 0 (S_0 positive definite) as above, those of n > 0 the real
+    eigenvectors x with the largest weight of the n = 0 target vector c in the S_0 metric,
+        (c^T S_0 x)^2 / (c^T S_0 c x^T S_0 x)
+    (each root assigned once, the targets in their order).  An indefinite S_n (S_n relative to S_0 with negative
+    eigenvalues, bridge_overlap_check) has spurious roots far below the physical one, whose eigenvectors have almost no S_n
+    norm (x^T S_n x / x^T S_0 x of 0.02 - 0.08) and no weight of the order-0 ground state; the physical root keeps a
+    weight of about 0.8 - 1.  Be2 cc-pVTZ 3.0 A, K = 1 (lowest relative eigenvalues of S_1 / S_2 -0.52 / -0.015), errors
+    vs FCI: lowest roots +212 uEh / -4.66 Eh / -268 mEh, root following +212 / +794 / +367 uEh; canonical orthogonalization
+    of S_n (relative eigenvalues above 0.15) or the removal of fragment states (as the K = 0 overlap truncation, without
+    reoptimization) are far worse; well conditioned S_n (Cu2+-OH2) give the lowest roots.
+    Returns ({n: array of E(n) of the roots}, {n: array of the weights of the chosen roots}).
+    """
+    from scipy.linalg import eig
+    roots = list(roots)
+    S0 = S[0]
+    energies, weights = {}, {}
+    ref = None
+    S_n = np.zeros_like(S0)
+    H_n = np.zeros_like(S0)
+    for n in range(len(H)):
+        S_n = S_n + S[n]
+        H_n = H_n + H[n]
+        w, V = eig(H_n, S_n)
+        real = np.flatnonzero(np.isfinite(w) & (np.abs(w.imag) < 1e-8 * max(1.0, np.nanmax(np.abs(w[np.isfinite(w)].real)))))
+        real = real[np.argsort(w[real].real)]
+        V = V[:, real].real
+        E = w[real].real
+        lowest = np.array([E[k] if k < len(E) else np.nan for k in roots])
+        if n == 0 or not root_following or ref is None:
+            chosen = [k if k < len(E) else None for k in roots]
+            if n == 0:
+                ref = [V[:, k] if k is not None else None for k in chosen]
+        else:
+            norms = np.einsum("ij,ij->j", V, S0 @ V)
+            free = np.ones(len(E), bool)
+            chosen = []
+            for c in ref:
+                if c is None or not free.any():
+                    chosen.append(None)
+                    continue
+                wt = (c @ S0 @ V) ** 2 / (norms * (c @ S0 @ c))
+                wt[~free] = -1
+                j = int(np.argmax(wt))
+                free[j] = False
+                chosen.append(j)
+        energies[n] = np.array([E[j] if j is not None else np.nan for j in chosen])
+        weights[n] = np.array([((ref[i] @ S0 @ V[:, j]) ** 2 / ((V[:, j] @ S0 @ V[:, j]) * (ref[i] @ S0 @ ref[i])))
+                               if j is not None and ref[i] is not None else np.nan for i, j in enumerate(chosen)])
+        if verbose and n > 0 and root_following and not np.allclose(energies[n], lowest, equal_nan=True):
+            print(f"bridge XR[{n}] root following: the roots {[int(np.searchsorted(E, e)) for e in energies[n]]} of "
+                  f"the real eigenvalues (weights of the XR[0] target vectors {np.round(weights[n], 3)}) instead of the "
+                  f"lowest ones {lowest} (spurious roots of an indefinite S^[{n}])")
+    return energies, weights

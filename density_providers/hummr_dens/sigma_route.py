@@ -56,10 +56,17 @@ from hummr_dens import recouple as rc
 SIGMA_ROUTE = os.environ.get("XR_SIGMA_ROUTE", "1") == "1"
 SIGMA_CHECK = os.environ.get("XR_SIGMA_CHECK", "") == "1"
 TIMINGS = os.environ.get("HUMMR_XR_TIMINGS", "") != ""
-# The sizes below are the defaults without a memory budget (provider.memory_budget None); with a budget they scale
-# with the provider's engine share M = provider.memory_budget (see SigmaRoute.__init__): open chunks M/4 (as the
-# transient chunks of streamed.py), v_b caches M/4, extended engine M/2, every J engine M/(2 J_ENGINES).  An explicit
-# environment variable wins in both cases.
+# The sizes below are the defaults without a memory budget (provider.memory_budget None); with a budget they follow
+# the provider's share M = provider.memory_budget, read when they are used (so that bridge_parallel.scale_budgets
+# divides them in the workers as well): SIGMA_FRACTION = M/2 for the whole route, M/8 each for the open chunks (at most
+# XR_TRANSIENT_CAP_BYTES, as the transient chunks of streamed.py), the v_b caches (_v and _v3 together), the extended
+# engine and all J engines together; the share of an engine covers its densities and its shared op lists (which follow
+# its density cache limit), i.e. its limit is half of the share (before: open chunks M/4, v_b caches M/4 each for _v
+# and _v3, extended engine M/2, J engines M/2, the op lists on top: up to 1.5 M + 1 M).  An explicit environment
+# variable wins in both cases (the engine variables are density cache limits, as before).
+SIGMA_FRACTION = 0.5
+SIGMA_PART = SIGMA_FRACTION / 4
+TRANSIENT_CAP_BYTES = float(os.environ.get("XR_TRANSIENT_CAP_BYTES") or 2e9)
 def _env_bytes(name):
     return float(os.environ[name]) if os.environ.get(name) else None
 OPEN_CHUNK_BYTES = _env_bytes("XR_SIGMA_CHUNK_BYTES") or 4e9         # ket-side bytes of one open contraction
@@ -148,18 +155,59 @@ class SigmaRoute:
 
     def __init__(self, provider):
         self.p = provider
-        M = provider.memory_budget
-        scaled = lambda env, frac, default: (_env_bytes(env) if _env_bytes(env) is not None else
-                                             default if M is None else frac * M)
-        self._open_chunk = scaled("XR_SIGMA_CHUNK_BYTES", 0.25, OPEN_CHUNK_BYTES)
-        self._v_cache = scaled("XR_SIGMA_CACHE_BYTES", 0.25, V_CACHE_BYTES)
-        self._ext_cache = scaled("XR_SIGMA_EXT_CACHE_BYTES", 0.5, EXT_CACHE_BYTES)
-        self._j_cache = scaled("XR_SIGMA_J_CACHE_BYTES", 0.5 / J_ENGINES, J_CACHE_BYTES)
         self._v = {}            # (bra sector, swapped, W key) -> list of v_b (extended layout)
         self._v_bytes = 0
         self._emb = {}          # (sector, swapped / "bra"/"ket", id) -> embedded vectors
         self._v3, self._v3_bytes = {}, 0     # open-index route: sigma vectors of the V group (LRU)
         self._rest = {}         # open-index route: short densities and the pieces of the factorization
+
+    # ---------------------------------------------------------------------------------------- memory limits
+    def _limit(self, env, fraction, default):
+        if _env_bytes(env) is not None:
+            return _env_bytes(env)
+        M = self.p.memory_budget
+        return default if M is None else fraction * M
+
+    @property
+    def _open_chunk(self):
+        return min(self._limit("XR_SIGMA_CHUNK_BYTES", SIGMA_PART, OPEN_CHUNK_BYTES), TRANSIENT_CAP_BYTES) \
+            if _env_bytes("XR_SIGMA_CHUNK_BYTES") is None else _env_bytes("XR_SIGMA_CHUNK_BYTES")
+
+    @property
+    def _v_cache(self):
+        """bytes of _v and _v3 together"""
+        return self._limit("XR_SIGMA_CACHE_BYTES", SIGMA_PART, V_CACHE_BYTES)
+
+    @property
+    def _ext_cache(self):
+        """density cache limit of the extended engine (half of its share; the op lists follow the limit)"""
+        return self._limit("XR_SIGMA_EXT_CACHE_BYTES", SIGMA_PART / 2, EXT_CACHE_BYTES)
+
+    @property
+    def _j_cache(self):
+        """density cache limit of every J engine (half of its share of SIGMA_PART / J_ENGINES)"""
+        return self._limit("XR_SIGMA_J_CACHE_BYTES", SIGMA_PART / (2 * J_ENGINES), J_CACHE_BYTES)
+
+    def apply_limits(self):
+        """the current limits on the existing extended and J engines of the fragment and on the v_b caches (after a
+        change of provider.memory_budget, e.g. bridge_parallel.scale_budgets in a worker)"""
+        frag = self.p.fragment
+        for store, limit in (("_sigma_ext", self._ext_cache), ("_sigma_j", self._j_cache)):
+            for entry in frag.__dict__.get(store, {}).values():
+                if entry[0] is not frag:    # (complete spaces: the fragment's own engine, limited by the provider)
+                    entry[0]._engine.set_density_cache_limit(int(limit))
+        if self._v_bytes + self._v3_bytes > self._v_cache:
+            self._v.clear(); self._v3.clear()
+            self._v_bytes = self._v3_bytes = 0
+
+    def _keep_v(self, key, value):
+        """_v[key] = value within _v_cache (shared with _v3; the whole _v is dropped when full, as before)"""
+        nbytes = sum(v.nbytes for v in value) if isinstance(value, list) else value.nbytes
+        if self._v_bytes + self._v3_bytes + nbytes > self._v_cache:
+            self._v.clear()
+            self._v_bytes = 0
+        self._v[key] = value
+        self._v_bytes += nbytes
 
     # --------------------------------------------------------------------------------------------------------
     def match(self, name, channel, orb_labels, operands):
@@ -284,12 +332,7 @@ class SigmaRoute:
         if SIGMA_DROP_OPEN and hasattr(eng._engine, "drop_open_engines"):
             eng._engine.drop_open_engines()
         STATS["s_open"] += time.time() - t0
-        nbytes = sum(v.nbytes for v in vs)
-        if self._v_bytes + nbytes > self._v_cache:
-            self._v.clear()
-            self._v_bytes = 0
-        self._v[key] = vs
-        self._v_bytes += nbytes
+        self._keep_v(key, vs)
         return vs
 
     # --------------------------------------------------------------------------------------------------------
@@ -320,13 +363,20 @@ class SigmaRoute:
             k3 = k2s[2]
             T4 = np.ascontiguousarray(np.einsum("pqxs->qpsx", W) + W)
             ch = (channel[0], channel[1], channel[2], 1, ((0, k3), (0, k3)))
-            if COMM_EXPLICIT:
+            # (one channel of that density has n_b n_k n^4 elements, not bounded by the budget otherwise: the provider's
+            #  LRU cache keeps at least one entry; Be2 cc-pVTZ 3.0 A K2, weak sectors of 58 states: 19 GB per channel,
+            #  the out-of-memory kill at the 100 GB cap; the kernel route instead if it exceeds a transient chunk)
+            n_orb = T4.shape[0]
+            explicit_bytes = 8.0 * len(bra_vecs) * len(ket_vecs) * n_orb ** 4
+            if COMM_EXPLICIT and explicit_bytes <= self.p._transient_bytes():
+                STATS["comm_explicit"] = STATS.get("comm_explicit", 0) + 1
                 # the explicit ccaa density of the sector pair (CG convention, the provider's LRU cache: one build serves
                 # all channels and calls), back to stretched elements (the same CG factor as the cccaaa channel)
                 D = self.p._native("ccaa", 1, bra_sector, ket_sector, swapped)[ch]       # (b, k, q, p, s, Y)
                 R = np.tensordot(D, T4, axes=([2, 3, 4], [0, 1, 2]))                       # (b, k, Y, X)
                 R *= self.p._cg_factor(ch)
             else:
+                STATS["comm_kernel"] = STATS.get("comm_kernel", 0) + 1
                 R = np.asarray(self.p.fragment.contract_density_sector(2, 2, 1, bra_sector, ket_sector, bra_vecs,
                                                                        ket_vecs, ch, [0, 1, 2, -1], T4, None))
             result -= np.transpose(R, (0, 1, 3, 2))
@@ -593,7 +643,7 @@ class SigmaRoute:
         STATS["s_open"] += time.time() - t0
         out = out.reshape(out.shape[0], m * n)
         if cache and out.nbytes <= self._v_cache:
-            while self._v3 and self._v3_bytes + out.nbytes > self._v_cache:
+            while self._v3 and self._v_bytes + self._v3_bytes + out.nbytes > self._v_cache:
                 self._v3_bytes -= self._v3.pop(next(iter(self._v3))).nbytes
             self._v3[key] = out
             self._v3_bytes += out.nbytes
@@ -663,7 +713,7 @@ class SigmaRoute:
                     [0, 0, 0, 0], True, W))
                 vs.append(sig)
                 STATS["n_open"] += 1
-            self._v[key] = np.concatenate(vs, axis=1)        # (CSF, bra)
+            self._keep_v(key, np.concatenate(vs, axis=1))    # (CSF, bra; before: not counted)
         V = self._v[key]
         result = V.T @ np.stack([np.asarray(k) for k in ket_vecs], axis=1)
         STATS["s_open"] += time.time() - t0

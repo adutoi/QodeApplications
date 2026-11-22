@@ -138,6 +138,7 @@ import diagrammatic_expansion
 from qode.math.tensornet       import evaluate
 from diagrams.build_diagram    import resolve_density
 from hummr_dens.streamed       import StreamedDensityType
+import state_window
 
 def _split_factors(array, own_axes, thresh):
     """
@@ -281,6 +282,7 @@ class V_factorized_precontract(object):
                 result *= sign
             return result
         rho = resolve_density(densities_m[rho_type][chg_i, chg_j], channel, label)
+        rho = state_window.density(densities_m, (chg_i, chg_j), channel, rho)
         return raw(evaluate(rho(*([0, 1] + rho_indices)) @ tl_tensor.init(operand[0])(*operand[1])))
     def _rule(self, label, frags):
         rho_type, rho_indices, int_indices, blocks, m, own_axes, free_idx = self._setup(label, frags)
@@ -488,6 +490,7 @@ class pair_slot_precontract(object):
                     rho_c = resolve_density(rho[chg_i, chg_j], channel, label)
                 except KeyError:
                     return None
+                rho_c = state_window.density(densities_m, (chg_i, chg_j), channel, rho_c)
                 labels = [f"pair{l}" if l in matrices else l for l in rho_indices]
                 expr = rho_c(*([0, 1] + labels))
                 for op, op_labels in operands:

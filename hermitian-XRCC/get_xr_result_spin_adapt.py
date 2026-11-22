@@ -200,39 +200,70 @@ def resolve_memory_budget(memory_budget, n_mo, n_act, xr_level, states, n_frag=2
         return max(fraction * node_memory - others - estimate, 0.0)
     return float(memory_budget)
 
-def apply_memory_budget(memory_budget, n_frag=2):
-    """
-    Splits the budget B of one XR Hamiltonian build: B/8 for the large pre-contracted intermediates (precontract),
-    B/16 for the small ones above the unbounded size, B/n_frag for the density provider of every fragment, which
-    gives half of it to hummr's density engines, a quarter to its explicit densities and an eighth to transformed
-    densities (see hummr_dens/streamed.py). For a dimer of one molecule (one shared hummr instance) the caches add up
-    to B/8 + B/16 + B/4 + 2 x (B/8 + B/16) = 13/16 B, the rest is left for live data and transient chunks (before:
-    up to 1.4 B, mains/xr_performance_optimizations.md). Returns the budget of one density provider.
+PRECONTRACT_LARGE_FRACTION = 1 / 8
+PRECONTRACT_SMALL_FRACTION = 1 / 16
+_BUDGET_PRINTED = set()
 
-    The complete split of B (dimer, provider budget P = B/2, hummr engine share M = P/2 = B/4; every size can be
-    overridden by its environment variable, see the modules):
-      precontract large intermediates                    B/8     (here)
-      precontract small intermediates                    B/16    (here)
-      hummr density engines (ket sides, rest densities)  M = B/4 (streamed.py, set_density_cache_limit; shared
-                                                                  hummr instance: counted once)
-      hummr shared op lists (SharedOps)                  M = B/4 (follows set_density_cache_limit; this is on top of
-                                                                  the 13/16 B above, i.e. 17/16 B in total, accepted
-                                                                  as live data dominates anyway; before: fixed 8 GB)
-      explicit densities, per provider                   P/4 = B/8   (streamed.py, EXPLICIT_FRACTION)
-      transformed densities / transient chunks, per prov P/8 = B/16  (streamed.py, CACHED_DENSITY_FRACTION)
-      sigma route (selected spaces only), per provider   open chunks M/4, v_b caches M/4, extended engine M/2,
-                                                         J engines M/2 in total (hummr_dens/sigma_route.py)
-      hummr owned embedding (transient)                  at most min(4 GB, M), else the thread-local form
-                                                         (fixed 512 MB, kEmbedLocalBytes in densities_general.cpp)
-    Not covered: the explicit small densities (< 4 operators), integrals, Python transients, hummr's transient
-    intermediates within one call and its thread-local chain outputs (HUMMR_CHAIN_LOCAL_MAX entries per thread).
-    The bridge splits its own budget (xr_workflow.run_xr: kernel memo B/3; bridge_mixed.MixedEvaluator ~7/8 B).
-    The split is proportional for now; at large budgets presumably only the large precontract cache (and the hummr
-    engines) should keep growing, to be refined from cache statistics of profiled runs.
+def budget_shares(memory_budget, n_frag=2, n_engines=None):
     """
-    precontract_module.set_large_cache_limit(memory_budget / 8)
-    precontract_module.set_small_cache_limit(memory_budget / 16)
-    return memory_budget / n_frag
+    The split of the budget B of one XR Hamiltonian build over all caches and transient chunks that have a limit, such
+    that they add up to B (every size can be overridden by its environment variable, see the modules):
+      precontract large / small intermediates      B/8, B/16 (here)
+      per hummr engine of a fragment                M = P/2: densities M/2 (set_density_cache_limit, streamed.engine_limit)
+                                                    and its shared op lists M/2 (SharedOps follow the limit);
+                                                    identical fragments share one engine (n_engines)
+      per density provider (budget P, M = P/2)      explicit densities M/2, transformed densities M/4, one transient
+                                                    chunk M/4 (at most XR_TRANSIENT_CAP_BYTES, default 2 GB), reuse
+                                                    cache M/16, batch memo M/16, chunk memo M/4, sigma route M/2
+                                                    (streamed.provider_fraction, sigma_route.SIGMA_FRACTION)
+    i.e. B = 3/16 B + n_engines M + n_frag provider_fraction M.  Not covered: live data (the explicit small densities
+    with fewer than 4 operators, integrals, the matrices being built), hummr's transient intermediates within one call
+    (e.g. the owned embedding up to min(4 GB, the engine limit), its thread-local chain outputs) and Python
+    transients.  The bridge splits its budget itself (xr_workflow.run_xr: kernel memo B/3; MixedEvaluator).
+    Before (2026-11-20): P = B/2 with the op lists, the sigma route (up to 1.5 M) and the chunk memo (up to 2 M) on top
+    of the 13/16 B of the documented shares.  Returns a dict with B, P, M and the shares in bytes.
+    """
+    from hummr_dens import streamed as streamed_module
+    B = float(memory_budget)
+    n_eng = n_frag if n_engines is None else max(1, min(int(n_engines), n_frag))
+    f_prov = streamed_module.provider_fraction()
+    M = (1 - PRECONTRACT_LARGE_FRACTION - PRECONTRACT_SMALL_FRACTION) * B / (n_eng + n_frag * f_prov)
+    return {"B": B, "P": 2 * M, "M": M, "n_engines": n_eng, "n_providers": n_frag,
+            "precontract large": PRECONTRACT_LARGE_FRACTION * B, "precontract small": PRECONTRACT_SMALL_FRACTION * B,
+            "hummr engines": n_eng * M, "providers": n_frag * f_prov * M}
+
+def hummr_engine_count(dens_builder, names):
+    """the number of distinct hummr engines of the fragments names (identical fragments share one)"""
+    try:
+        return len({id(dens_builder.engine.fragments[n]._engine) for n in names})
+    except (AttributeError, KeyError):
+        return None
+
+def apply_memory_budget(memory_budget, n_frag=2, n_engines=None):
+    """
+    Sets the precontract cache limits for the budget B of one XR Hamiltonian build and returns the budget P of one
+    density provider, from the split of budget_shares (all limited caches and transients within B; n_engines: the
+    distinct hummr engines, default n_frag).
+    """
+    shares = budget_shares(memory_budget, n_frag, n_engines)
+    precontract_module.set_large_cache_limit(shares["precontract large"])
+    precontract_module.set_small_cache_limit(shares["precontract small"])
+    # (the transient bytes of one sector block: larger ones are evaluated in state chunks, see state_window.py)
+    import state_window
+    threshold = state_window.threshold_for_budget(shares["B"])
+    state_window.set_chunk_bytes(threshold)
+    key = (round(shares["B"]), shares["n_engines"], n_frag)
+    if key not in _BUDGET_PRINTED:
+        _BUDGET_PRINTED.add(key)
+        gb = lambda x: f"{x / 1e9:.2f}"
+        print(f"memory budget {gb(shares['B'])} GB: precontract {gb(shares['precontract large'])} + "
+              f"{gb(shares['precontract small'])} GB, {shares['n_engines']} hummr engine(s) of {gb(shares['M'])} GB "
+              f"(densities and op lists half each), {n_frag} density providers of {gb(shares['P'])} GB "
+              f"({gb(shares['providers'])} GB in total for their caches, transient chunks and sigma routes); "
+              + ("no state chunks" if state_window.chunk_bytes() is None else
+                 f"sector blocks with more than {gb(state_window.chunk_bytes())} GB of intermediates in state chunks"),
+              flush=True)
+    return shares["P"]
 
 def build_frag_densities(dens_builder, frag_name, states, xr_level, n_elec_ref, bra_states=None, streamed=False,
                          memory_budget=None):
@@ -256,7 +287,8 @@ def build_frag_densities(dens_builder, frag_name, states, xr_level, n_elec_ref, 
     if hasattr(dens_builder, "engine"):    # hummr backend (the reference backend of the tests has no such options)
         fragment = dens_builder.engine.fragments[frag_name]
         memory_budget = apply_memory_budget(resolve_memory_budget(memory_budget, fragment.xr_n_mo, fragment.n_act,
-                                                                  xr_level, states))
+                                                                  xr_level, states),
+                                            n_engines=hummr_engine_count(dens_builder, list(dens_builder.engine.fragments)))
         options = dict(streamed=streamed, memory_budget=memory_budget)
     if bra_states is None:
         rho = dens_builder.build_densities(frag_name, xr_level, states, states, **options)
@@ -502,6 +534,20 @@ def _product_ordering(H2blocked, dens, frag_sectors, dimer_sectors):
         return [dimer_index[key0 + key1] for key0 in frag_states[0] for key1 in frag_states[1]]
     return H2blocked[numpy.ix_(product_mapping('n_states_bra'), product_mapping('n_states'))]
 
+def _in_workers(fn, label):
+    """fn() (a list of dimer matrices) in the forked workers of bridge_parallel (XR_WORKERS > 1 or run_xr(workers=...)):
+    every worker evaluates the transitions of fragment 0 it owns in XR_term.dimer_matrix, the partial matrices are
+    summed; serial with one worker"""
+    try:
+        import bridge_parallel
+    except ImportError:
+        return fn()
+    return bridge_parallel.run(fn, label)
+
+def _matrix_in_workers(fn, label):
+    """_in_workers for one dimer matrix (fn: a linear sum of XR_term.dimer_matrix calls only, no products of them)"""
+    return _in_workers(lambda: [fn()], label)[0]
+
 def get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=None):
     """
     target_charge: if given, XR[1]/[2] warn if the lowest eigenvalue of the inverted S2 in the block of this total
@@ -552,9 +598,12 @@ def get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_
                    + XR_term.monomer_matrix(SU_blocks_bior, {1: D.SU1[0]}, m, frag_sectors[m], matrix_timer) \
                    + XR_term.monomer_matrix(SV_blocks_bior, {1: D.SV1[0]}, m, frag_sectors[m], matrix_timer) ]
 
-        H2blocked  = XR_term.dimer_matrix(ST_blocks_bior, {2: D.ST2[0]}, (0,1), dimer_sectors, matrix_timer)
-        H2blocked += XR_term.dimer_matrix(SU_blocks_bior, {2: D.SU2[0]}, (0,1), dimer_sectors, matrix_timer)
-        H2blocked += XR_term.dimer_matrix(SV_blocks_bior, {2: D.SV2[0]}, (0,1), dimer_sectors, matrix_timer)
+        def dimer_terms():
+            H2 = XR_term.dimer_matrix(ST_blocks_bior, {2: D.ST2[0]}, (0,1), dimer_sectors, matrix_timer)
+            H2 += XR_term.dimer_matrix(SU_blocks_bior, {2: D.SU2[0]}, (0,1), dimer_sectors, matrix_timer)
+            H2 += XR_term.dimer_matrix(SV_blocks_bior, {2: D.SV2[0]}, (0,1), dimer_sectors, matrix_timer)
+            return [H2]
+        H2blocked, = _in_workers(dimer_terms, "XR[0] dimer terms")
     elif xr_order in (1, 2):
         # as in get_xr_result.get_xr_H:  H2 = S2^-1 S2H2 - (monomer terms), with the S expansion up to xr_order
         # S2 is inverted in the bra space, i.e. for rectangular builds (bra != ket states) it is built from the
@@ -579,10 +628,16 @@ def get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_
                    + XR_term.monomer_matrix(SV_blocks_symm, {1: D.SV1[0]}, m, frag_sectors[m], matrix_timer) ]
 
         S_diagrams_order = D.S2[1] if xr_order == 1 else D.S2[1] + D.S2[2]
-        S2 = XR_term.dimer_matrix(S_blocks, {0: D.S0[0], 2: S_diagrams_order}, (0,1), dimer_sectors, matrix_timer)
-
-        S2H2 = _s2h2(struct(ST_symm=ST_blocks_symm, SU_symm=SU_blocks_symm, SV_symm=SV_blocks_symm, ST_bior=ST_blocks_bior,
-                            SU_bior=SU_blocks_bior, SV_bior=SV_blocks_bior, SV_diff=SV_blocks_diff), xr_order, dimer_sectors, matrix_timer)
+        def dimer_terms():
+            S2 = XR_term.dimer_matrix(S_blocks, {0: D.S0[0], 2: S_diagrams_order}, (0,1), dimer_sectors, matrix_timer)
+            S2H2 = _s2h2(struct(ST_symm=ST_blocks_symm, SU_symm=SU_blocks_symm, SV_symm=SV_blocks_symm, ST_bior=ST_blocks_bior,
+                                SU_bior=SU_blocks_bior, SV_bior=SV_blocks_bior, SV_diff=SV_blocks_diff), xr_order, dimer_sectors,
+                         matrix_timer)
+            H1_dimer = XR_term.dimer_matrix(ST_blocks_symm, {1: D.ST1[0]}, (0,1), dimer_sectors, matrix_timer)
+            H1_dimer += XR_term.dimer_matrix(SU_blocks_symm, {1: D.SU1[0]}, (0,1), dimer_sectors, matrix_timer)
+            H1_dimer += XR_term.dimer_matrix(SV_blocks_symm, {1: D.SV1[0]}, (0,1), dimer_sectors, matrix_timer)
+            return [S2, S2H2, H1_dimer]
+        S2, S2H2, H1_dimer = _in_workers(dimer_terms, f"XR[{xr_order}] dimer terms")
 
         # The rows/columns of the sector pairs, which cannot couple to target_multiplicity, vanish (they are only
         # kept for the tensor-product basis), so S2 is inverted on the coupling ones (identity elsewhere).
@@ -601,9 +656,7 @@ def get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_
         S2inv = qode.math.precise_numpy_inverse(S2)
 
         H2blocked  = S2inv @ S2H2
-        H2blocked -= XR_term.dimer_matrix(ST_blocks_symm, {1: D.ST1[0]}, (0,1), dimer_sectors, matrix_timer)
-        H2blocked -= XR_term.dimer_matrix(SU_blocks_symm, {1: D.SU1[0]}, (0,1), dimer_sectors, matrix_timer)
-        H2blocked -= XR_term.dimer_matrix(SV_blocks_symm, {1: D.SV1[0]}, (0,1), dimer_sectors, matrix_timer)
+        H2blocked -= H1_dimer
     else:
         raise NotImplementedError(f"xr order {xr_order} is not implemented for the spin-adapted build")
 
@@ -769,8 +822,9 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
         return memo[id(i), name]
     def S_order(i, k):
         """the order-k term of S2 (k = 0: the identity; symmetric, see overlap_terms)"""
-        return term(i, ("S", k), lambda: XR_term.dimer_matrix(engine(i).S, {0: D.S0[0]} if k == 0 else {2: D.S2[k]}, (0,1),
-                                                              dimer_sectors, matrix_timer, symmetric=True))
+        return term(i, ("S", k), lambda: _matrix_in_workers(lambda: XR_term.dimer_matrix(
+            engine(i).S, {0: D.S0[0]} if k == 0 else {2: D.S2[k]}, (0,1), dimer_sectors, matrix_timer, symmetric=True),
+            f"S2 order {k}"))
     for k, matrix in (metric_terms or {}).items():
         if k <= metric_order:
             memo[id(metric_ints.get(k, ints)), ("S", k)] = matrix
@@ -781,9 +835,11 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
             terms = {1: D.ST1[0], 2: D.ST2[0]} if monomer else {2: D.ST2[0]}
             H = M(e.ST_bior, terms) + M(e.SU_bior, {k: {1: D.SU1, 2: D.SU2}[k][0] for k in terms})
             return H + M(e.SV_bior, {k: {1: D.SV1, 2: D.SV2}[k][0] for k in terms})
-        return term(i, ("H0", monomer), f)
+        return term(i, ("H0", monomer), lambda: _matrix_in_workers(f, "H0"))
     def L1(i):
-        return term(i, "L1", lambda: _s2h2(engine(i), 1, dimer_sectors, matrix_timer) - (S_order(i, 0) + S_order(i, 1)) @ H0(i))
+        # (the dimer matrices in the workers first, the products of them afterwards in this process)
+        return term(i, "L1", lambda: _matrix_in_workers(lambda: _s2h2(engine(i), 1, dimer_sectors, matrix_timer), "S2H2^[1]")
+                    - (S_order(i, 0) + S_order(i, 1)) @ H0(i))
     def dL2(i):
         """L^[2] - L^[1]: only the terms of S2H2 that change from XR[1] to XR[2] (_s2h2), i.e. the order-2 diagrams and
         the orders 0 and 1 with the integrals that change between them (as differences), and S2_(2) H0"""
@@ -806,10 +862,11 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
                 # (the order-2 diagrams with V_diff - V: ~40 % of the wall time of the naphthalene dimer with the
                 #  complete V, see FACTORIZE_V_DIFFERENCE)
                 SV_dV1 = SV_factorized(dV1) if FACTORIZE_V_DIFFERENCE else e.B(struct(S=S, V=dV1), SV_diagrams)
-            dS2H2 = dimer_matrix_sum([(e.B(struct(S=S, T=dT), ST_diagrams), {2: D.ST2[1]}), (e.ST_bior, {2: D.ST2[2]}),
-                                      (e.B(struct(S=S, U=dU), SU_diagrams), {2: D.SU2[1]}), (e.SU_bior, {2: D.SU2[2]}),
-                                      (e.B(struct(S=S, V=dV0), SV_diagrams), {1: D.SV1[0], 2: D.SV2[0]}),
-                                      (SV_dV1, {2: D.SV2[1]}), (SV_bior, {2: D.SV2[2]})], dimer_sectors, matrix_timer)
+            dS2H2 = _matrix_in_workers(lambda: dimer_matrix_sum(
+                [(e.B(struct(S=S, T=dT), ST_diagrams), {2: D.ST2[1]}), (e.ST_bior, {2: D.ST2[2]}),
+                 (e.B(struct(S=S, U=dU), SU_diagrams), {2: D.SU2[1]}), (e.SU_bior, {2: D.SU2[2]}),
+                 (e.B(struct(S=S, V=dV0), SV_diagrams), {1: D.SV1[0], 2: D.SV2[0]}),
+                 (SV_dV1, {2: D.SV2[1]}), (SV_bior, {2: D.SV2[2]})], dimer_sectors, matrix_timer), "dS2H2^[2]")
             return dS2H2 - S_order(i, 2) @ H0(i)
         return term(i, ("dL2", repr(leakage_v_thresh)), f)
 
