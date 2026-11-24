@@ -380,8 +380,14 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         """target energy, right and left eigenvectors (reshaped to the product dimensions) and H1"""
         if len(target_states) > 1:
             raise NotImplementedError("the gradient based variant is only implemented for a single target state")
-        H1, H2 = get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=target_charge)
-        mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
+        from get_xr_result_spin_adapt import get_xr_H_target
+        if target_charge is not None:
+            # (the dimer term only in the target product states, excitonic.IndexedBlock)
+            H1, H2 = get_xr_H_target(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge)
+            mask = H2.index
+        else:
+            H1, H2 = get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=target_charge)
+            mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
         out = struct(log=lambda *args: None)
         E, vec_l, vec_r = excitonic.fci((H1, [[None, H2], [None, None]]), out, timer(), target_state=target_states[0],
                                         get_left_and_right=True, basis_mask=mask)
@@ -496,11 +502,18 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         (default: the target states) in the product basis of the current states"""
         roots = target_states if roots is None else roots
         n_states = [count_states(drop_empty_sectors(states[frag])) for frag in range(2)]
-        H1, H2 = get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=target_charge)
+        from get_xr_result_spin_adapt import get_xr_H_target
+        if target_charge is not None:
+            # (the dimer term only in the target product states, excitonic.IndexedBlock)
+            H1, H2 = get_xr_H_target(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge)
+            mask = H2.index
+        else:
+            H1, H2 = get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=target_charge)
+            mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
         last.H1 = H1
         # an int target_state allows excitonic.fci to use the sparse eigensolver
-        mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
         E, vecs = get_xr_states_from_H(H1, H2, target_state=roots if len(roots) > 1 else roots[0], basis_mask=mask)
+        H2 = None
         vecs = vecs.reshape(vecs.shape[0], -1)
         dims = [H.shape[0] for H in H1]
         real_vecs = real_eigenvectors(np.atleast_1d(E), vecs)

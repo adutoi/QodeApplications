@@ -244,12 +244,110 @@ def _build_fci_matrix(monomer_Hamiltonians, dimer_Couplings, sparse=False):
     return Hmat if sparse else Hmat.toarray()
 
 
-def fci(H, out, timings, target_state=0, get_left_and_right=False, dense_cutoff=1000, basis_mask=None):
+class IndexedBlock:
+    """
+    A coupling term given only on a subset of the tensor-product basis: matrix[i, j] is the element between the product
+    states index[i] and index[j] (product ordering of all fragments, fragment-0 index major), the term vanishes outside.
+    E.g. the XR dimer term in the product states of the target charge and spin (get_xr_result_spin_adapt.get_xr_H_target),
+    for which neither the matrix of all sector pairs nor a reordered copy is ever formed.  owned: excitonic.fci may use
+    (and overwrite) matrix as the storage of the Hamiltonian block, if its index is the selection, i.e. no second copy.
+    """
+    def __init__(self, matrix, index, owned=False):
+        self.matrix, self.index, self.owned = matrix, numpy.asarray(index), owned
+        if matrix.shape != (len(self.index), len(self.index)):
+            raise ValueError(f"IndexedBlock: matrix {matrix.shape} does not match {len(self.index)} indices")
+    @property
+    def dtype(self):
+        return self.matrix.dtype
+    @property
+    def nbytes(self):
+        return self.matrix.nbytes
+
+
+def _masked_block(monomer_Hamiltonians, dimer_Couplings, sel, dims, row_chunk=2048):
+    """
+    the block H[sel][:, sel] of sum_f H1_f + sum_{m<n} H2_mn (any number of fragments, product ordering fragment-0 index
+    major), built directly in the selected product states (dense), without the tensor-product matrix of the full space
+    (whose CSR copy of a dense coupling and the Kronecker monomer terms needed several copies of the full D x D matrix:
+    N2 6-orbital fragments with ~400 states, D ~ 60 000, > 100 GB).  The couplings may be dense pair matrices (dims[m] *
+    dims[n] square, pair index a_m * dims[n] + a_n), sparse ones, or IndexedBlock (only their indices are filled; an
+    owned IndexedBlock on exactly the selection becomes the storage of the block, without a copy).  Empty couplings (None)
+    are skipped.
+    """
+    N = len(dims)
+    loc = numpy.unravel_index(sel, dims)              # (the local state of every fragment for every selected state)
+    mats = [numpy.asarray(h.toarray() if sp.issparse(h) else h) for h in monomer_Hamiltonians]
+    couplings = [(m, n, dimer_Couplings[m][n]) for m in range(N) for n in range(m + 1, N) if dimer_Couplings[m][n] is not None]
+    dtype = numpy.result_type(*mats, *[c.dtype for _, _, c in couplings])
+    n_sel = len(sel)
+    block = None
+    for k, (m, n, c) in enumerate(couplings):
+        if isinstance(c, IndexedBlock) and c.owned and len(c.index) == n_sel and numpy.array_equal(c.index, sel) \
+                and c.matrix.dtype == dtype:
+            block = c.matrix                          # (in place: no copy of the largest matrix)
+            couplings.pop(k)
+            break
+    if block is None:
+        block = numpy.zeros((n_sel, n_sel), dtype=dtype)
+    pos = None
+    for m, n, c in couplings:
+        if isinstance(c, IndexedBlock):
+            if pos is None:
+                pos = {int(I): i for i, I in enumerate(sel)}
+            p = numpy.array([pos.get(int(I), -1) for I in c.index])
+            if (p < 0).any():
+                raise ValueError("IndexedBlock: indices outside the selected product states")
+            block[numpy.ix_(p, p)] += c.matrix
+            continue
+        pair = loc[m] * dims[n] + loc[n]
+        rest = [g for g in range(N) if g not in (m, n)]
+        for r0 in range(0, n_sel, row_chunk):
+            r = slice(r0, min(n_sel, r0 + row_chunk))
+            part = c[pair[r]][:, pair].toarray() if sp.issparse(c) else numpy.asarray(c)[numpy.ix_(pair[r], pair)]
+            for g in rest:
+                part = part * (loc[g][r, None] == loc[g][None, :])
+            block[r] += part
+    for f in range(N):
+        rest = [g for g in range(N) if g != f]
+        for r0 in range(0, n_sel, row_chunk):
+            r = slice(r0, min(n_sel, r0 + row_chunk))
+            part = mats[f][numpy.ix_(loc[f][r], loc[f])]
+            for g in rest:
+                part = part * (loc[g][r, None] == loc[g][None, :])
+            block[r] += part
+    return block
+
+
+def _masked_two_fragment_block(monomer_Hamiltonians, coupling, sel, dims, row_chunk=2048, coupling_masked=False):
+    """(two fragments, see _masked_block; coupling_masked: coupling is the block of the selected states)"""
+    if coupling is not None and coupling_masked and not isinstance(coupling, IndexedBlock):
+        coupling = IndexedBlock(coupling, sel)
+    return _masked_block(monomer_Hamiltonians, [[None, coupling], [None, None]], numpy.asarray(sel), dims, row_chunk)
+
+
+def root_weights(ref, vecs):
+    """the weights |ref^H x|^2 / (|ref|^2 |x|^2) of the reference vector ref in the columns x of vecs"""
+    ref = numpy.asarray(ref).ravel()
+    return numpy.abs(numpy.conj(ref) @ vecs) ** 2 / (numpy.vdot(ref, ref).real * numpy.einsum("ij,ij->j", numpy.conj(vecs), vecs).real)
+
+
+def fci(H, out, timings, target_state=0, get_left_and_right=False, dense_cutoff=1000, basis_mask=None, ref_vecs=None,
+        follow_candidates=40, mix_thresh=0.05, mix_window=0.02, coupling_masked=False):
     """
     basis_mask: optional boolean array (or index list) over the tensor-product basis selecting the
                 states to diagonalize in (e.g. only a given total charge and the fragment spin pairs,
                 which can couple to the target multiplicity). The returned eigenvectors are given in
                 the full tensor-product basis, with zeros for the states outside of the mask.
+    ref_vecs:   optional root following: the reference vectors (full tensor-product basis, one per target root, e.g. the
+                XR[0] eigenvectors in the same state space); the returned roots are the real eigenvectors with the
+                largest weights of the reference vectors (root_weights, each root assigned once, the targets in their
+                order) instead of the lowest ones, among the lowest follow_candidates (all for a dense diagonalization)
+                real eigenvalues; the choice and the lowest roots are logged, the lowest roots are stored in
+                fci.last_lowest (energies) and the weights in fci.last_weights; fci.last_mixing: per target the other
+                real roots within mix_window (Eh) with a weight above mix_thresh, as (energy difference, weight)
+    With a mask (or IndexedBlock couplings, whose indices are then the selection if no mask is given) only the selected
+    block is built (_masked_block, any number of fragments); coupling_masked (deprecated): the dimer coupling H[0][1] is
+    the block of the masked states, as an IndexedBlock on the selection.
     """
 
     monomer_Hamiltonians, dimer_Couplings = H
@@ -258,11 +356,29 @@ def fci(H, out, timings, target_state=0, get_left_and_right=False, dense_cutoff=
 
     timings.start()
 
-    Hmat = _build_fci_matrix(
-        monomer_Hamiltonians,
-        dimer_Couplings,
-        sparse=True,
-    )
+    dims = [h.shape[0] for h in monomer_Hamiltonians]
+    D_full = int(numpy.prod(dims))
+    indexed = [c for row in dimer_Couplings for c in row if isinstance(c, IndexedBlock)]
+    if basis_mask is None and indexed:
+        basis_mask = indexed[0].index
+    if basis_mask is None:
+        sel = numpy.arange(D_full)
+    else:
+        sel = numpy.flatnonzero(basis_mask) if numpy.asarray(basis_mask).dtype == bool else numpy.asarray(basis_mask)
+    if coupling_masked:
+        if len(monomer_Hamiltonians) != 2 or basis_mask is None:
+            raise ValueError("coupling_masked requires two fragments and a basis_mask")
+        dimer_Couplings = [[None, IndexedBlock(dimer_Couplings[0][1], sel)], [None, None]]
+    if basis_mask is not None:
+        Hblock = _masked_block(monomer_Hamiltonians, dimer_Couplings, sel, dims)
+    else:
+        Hmat = _build_fci_matrix(
+            monomer_Hamiltonians,
+            dimer_Couplings,
+            sparse=True,
+        )
+        Hblock = Hmat[sel][:, sel]
+        Hmat = None
 
     timings.record("Build global H from H1 and H2")
 
@@ -270,12 +386,6 @@ def fci(H, out, timings, target_state=0, get_left_and_right=False, dense_cutoff=
 
     timings.start()
 
-    D_full = Hmat.shape[0]
-    if basis_mask is None:
-        sel = numpy.arange(D_full)
-    else:
-        sel = numpy.flatnonzero(basis_mask) if numpy.asarray(basis_mask).dtype == bool else numpy.asarray(basis_mask)
-    Hblock = Hmat[sel][:, sel]
     D = Hblock.shape[0]
 
     # Ensure target_state is a numpy array if it's a list/tuple for safe 2D slicing
@@ -286,23 +396,64 @@ def fci(H, out, timings, target_state=0, get_left_and_right=False, dense_cutoff=
         target_state_idx = target_state
 
     vecs_l = None
-    if D <= dense_cutoff or get_left_and_right or is_sequence:
-        A = Hblock.toarray()
+    if D <= dense_cutoff or get_left_and_right or is_sequence or ref_vecs is not None and D <= 8 * dense_cutoff:
+        A = Hblock.toarray() if sp.issparse(Hblock) else Hblock
+        Hblock = None
         if get_left_and_right:
             vals, vecs_l, vecs = scipy.linalg.eig(A, left=True, right=True, check_finite=False)
         else:
             vals, vecs = scipy.linalg.eig(A, check_finite=False, overwrite_a=True)
+        A = None
         idx = numpy.argsort(vals.real)
         vals, vecs = vals[idx], vecs[:, idx]
         if vecs_l is not None:
             vecs_l = vecs_l[:, idx]
     else:
-        k = target_state + 1
+        k = int(numpy.max(target_state_idx)) + 1
+        if ref_vecs is not None:
+            k = max(k, min(follow_candidates, D - 2))
         vals, vecs = sp.linalg.eigs(Hblock, k=k, which="SR", ncv=min(max(2*k+1, 40), D-1))
         idx = numpy.argsort(vals.real)
         vals, vecs = vals[idx], vecs[:, idx]
 
     timings.record("Diagonalization")
+
+    fci.last_lowest = vals[target_state_idx]
+    fci.last_weights = None
+    fci.last_mixing = None
+    if ref_vecs is not None:
+        targets = numpy.atleast_1d(target_state_idx)
+        refs = [r[sel] for r in (numpy.asarray(ref_vecs).reshape(D_full, -1).T)]
+        scale = max(1.0, numpy.abs(vals.real).max())
+        real = numpy.flatnonzero(numpy.abs(vals.imag) < 1e-8 * scale)
+        free = numpy.ones(len(real), bool)
+        chosen, weights, mixing = [], [], []
+        for t, ref in zip(targets, refs):
+            wt = root_weights(ref, vecs[:, real])
+            wt_all = wt.copy()
+            wt[~free] = -1
+            j = int(numpy.argmax(wt))
+            free[j] = False
+            chosen.append(real[j])
+            weights.append(wt[j])
+            # (the other real roots near the followed one, which carry a weight of the reference: intruder states)
+            dE = vals[real].real - vals[real[j]].real
+            mixing.append([(float(dE[k]), float(wt_all[k])) for k in numpy.flatnonzero((wt_all > mix_thresh) & (numpy.abs(dE) < mix_window))
+                           if k != j])
+        fci.last_mixing = mixing
+        chosen = numpy.array(chosen)
+        fci.last_weights = numpy.array(weights)
+        if min(weights) < 0.5:
+            out.log(f"WARNING: root following: the largest weight of a reference vector in the {len(real)} real roots is only "
+                    f"{min(weights):.3f}" + ("" if len(vals) == D else f" (only the lowest {len(vals)} roots were computed)"))
+        lowest = [real[t] if t < len(real) else t for t in targets]
+        if list(chosen) != list(lowest):
+            out.log(f"root following: the roots {list(chosen)} (weights of the reference vectors {numpy.round(weights, 3)}, "
+                    f"energies {vals[chosen].real}) instead of the lowest real ones {vals[lowest].real}")
+        else:
+            out.log(f"root following: the lowest roots (weights of the reference vectors {numpy.round(weights, 3)})")
+        fci.last_lowest = vals[lowest] if is_sequence else vals[lowest[0]]
+        target_state_idx = chosen if is_sequence else chosen[0]
 
     E = vals[target_state_idx]
 
@@ -317,4 +468,3 @@ def fci(H, out, timings, target_state=0, get_left_and_right=False, dense_cutoff=
         return E, embed(vecs_l[:, target_state_idx]), embed(vecs[:, target_state_idx])
     else:
         return E, embed(vecs[:, target_state_idx])
-

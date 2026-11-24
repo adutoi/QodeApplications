@@ -819,10 +819,10 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         """the S2 terms of the subset st_new of st_old (keep[frag] masks): principal submatrices (orthonormal states)"""
         old = s_terms(st_old)
         if old:
-            labels = dimer_labels([{chg: {mult: len(vecs) for mult, vecs in by_mult.items()} for chg, by_mult in st_old[frag].items()}
-                                   for frag in range(n_frag)], monomer_charges)
-            rows = keep[0][labels[:, 0]] & keep[1][labels[:, 1]]
-            s_terms(st_new).update({k: term[np.ix_(rows, rows)] for k, term in old.items()})
+            from get_xr_result_spin_adapt import subset_overlap_terms
+            n_states = [{chg: {mult: len(vecs) for mult, vecs in by_mult.items()} for chg, by_mult in st_old[frag].items()}
+                        for frag in range(n_frag)]
+            s_terms(st_new).update(subset_overlap_terms(old, n_states, keep, monomer_charges))
     dens_slot = {"states": None, "level": -1, "dens": None}
     def release_dens():
         dens_slot.update(states=None, level=-1, dens=None)

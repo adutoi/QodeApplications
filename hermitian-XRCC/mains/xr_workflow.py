@@ -70,7 +70,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
            overlap_max_cycles=4, leakage_metric_order=None, leakage_pair_thresh=None, metric_pair_thresh=None,
            leakage_v_thresh={2: 1e-5}, leakage_pair_slots=2.5, pair_rotation=False, bridge_strong="auto", bridge_out=None, bridge_s_nmax=None,
            bridge_mode="factorized", bridge_pair_thresh=None, bridge_closure_thresh=1e-8,
-           bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=1e-4, bridge_projected=True, bridge_root_following=True, bridge_kernel_memo_gb=None, kernel_memo_gb=0.0, bridge_mixed_memo_gb=None, bridge_mixed_open_gb=None, bridge_mixed_held_gb=None, workers=None, worker_threads=None, hummr_chain_local_max=None, transform_chunks=False, state_chunks=False, target_weights=None, eval_states=None,
+           bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=1e-4, bridge_projected=True, bridge_root_following=True, bridge_diagnostics=True, root_following=True, state_variation=True, bridge_kernel_memo_gb=None, kernel_memo_gb=0.0, bridge_mixed_memo_gb=None, bridge_mixed_open_gb=None, bridge_mixed_held_gb=None, workers=None, worker_threads=None, hummr_chain_local_max=None, transform_chunks=False, state_chunks=False, target_weights=None, eval_states=None,
            pair_export=None, overlap_only=False,
            fold_core=True, integrals="ri", aux_basis="hummr", monomer=None, frag_name="acene", sectors=None,
            fragments=None):
@@ -197,6 +197,18 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     bridge_root_following: True (default): E(n > 0) of the roots whose eigenvectors have the largest weight of the XR[0]
                            target vectors (S_0 metric), not the lowest ones, which an indefinite S^[n] makes spurious
                            (bridge_assembly.bridge_energies); False: the lowest real eigenvalues
+    bridge_diagnostics:    True (default): after the bridge energies, the intruder check (warnings) and, only if it warns,
+                           the state-space variation (E(n) after dropping 1-2 states of one sector of one fragment, no
+                           reoptimization; bridge_assembly.bridge_diagnostics; about a minute for ~1000 product states)
+    state_variation:       K = 0 with root_following: True (default): if the intruder check of XR[n] (the other roots within
+                           20 mEh with an XR[0] weight above 0.05, or a followed root with a weight below 0.95) warns, the
+                           variation of XR[n] after dropping 1-2 states of one sector of one fragment (no reoptimization,
+                           get_xr_result_spin_adapt.xr_state_variation; one more build of the XR[n] terms) is printed
+    root_following:        K = 0 (plain XR): True (default): XR[n >= 1] (and the leakage metric) are the real roots whose
+                           eigenvectors have the largest weight of the XR[0] target vectors of the same state space
+                           (the XR[0] of a truncated state space is computed for this), not the lowest ones
+                           (excitonic.fci ref_vecs); the lowest roots are printed as well ("final XR[n] energy (lowest
+                           root)"); False: the lowest roots
     bridge_mode:           "glued" (T_B on the bra, one rectangular XR build of all terms, bridge_assembly.GluedAssembly: S_A,
                            H_A), "factorized" (bridge tables x weak dimer terms, BridgeAssembly and bridge_mixed.
                            MixedEvaluator: S, H_weak, H_strong, H_mixed) or "both"
@@ -976,6 +988,9 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             from bridge_assembly import bridge_energies
             roots_b = [eval_states] if np.ndim(eval_states) == 0 else list(eval_states)
             E_roots, _ = bridge_energies(out["S"], H, roots_b, root_following=bridge_root_following)
+            if bridge_diagnostics:
+                from bridge_assembly import bridge_diagnostics as diagnose
+                diagnose(out["S"], H, [(kA[0], kA[1], iA, kB[0], kB[1], iB) for kA, iA, kB, iB in products], roots_b, E_roots)
             for n in range(len(H)):
                 E_b = E_roots[n] + E_nuc
                 bridge_en[n] = E_b if np.ndim(eval_states) else E_b[0]
@@ -1015,10 +1030,10 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         """the S2 terms of the subset st_new of st_old (keep[frag] masks): principal submatrices (orthonormal states)"""
         old = s_terms(st_old)
         if old:
-            labels = dimer_labels([{chg: {mult: len(vecs) for mult, vecs in by_mult.items()} for chg, by_mult in st_old[frag].items()}
-                                   for frag in range(n_frag)], monomer_charges)
-            rows = keep[0][labels[:, 0]] & keep[1][labels[:, 1]]
-            s_terms(st_new).update({k: term[np.ix_(rows, rows)] for k, term in old.items()})
+            from get_xr_result_spin_adapt import subset_overlap_terms
+            n_states = [{chg: {mult: len(vecs) for mult, vecs in by_mult.items()} for chg, by_mult in st_old[frag].items()}
+                        for frag in range(n_frag)]
+            s_terms(st_new).update(subset_overlap_terms(old, n_states, keep, monomer_charges))
     dens_slot = {"states": None, "level": -1, "dens": None}
     def release_dens():
         dens_slot.update(states=None, level=-1, dens=None)
@@ -1273,6 +1288,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             return []
     memory_report("before the final evaluations", hummr_fragments(), trim=True)
     final_en = {}
+    lowest_en = {}
     for label in dict.fromkeys(label for label, _ in spaces.values()):
         evs = [ev for ev in evaluations if spaces[ev][0] == label]
         sub_states = spaces[evs[0]][1]
@@ -1293,18 +1309,59 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         #  their common terms computed once, get_leakage_metric_H cache)
         leakage_cache = {} if sum(1 for ev in evs if ev in (1, 2, "metric")) >= 2 and os.environ.get("XR_LEAKAGE_CACHE", "1") == "1" \
                         else None
+        ref_vecs = None
+        if root_following and evs[0] != 0:
+            # (the XR[0] target vectors of this state space as the reference of the root following)
+            _, ref_vecs = get_xr_states(ints, dens, 0, monomer_charges, target_multiplicity, target_state=eval_states,
+                                        target_charge=target_charge)
+            print(f"root following: the XR[0] reference vectors of the state space of {', '.join(ev_name(ev) for ev in evs)}")
         for ev in evs:
+            follow = ref_vecs if root_following and ev != 0 else None
             if ev == "metric":
-                E, _ = get_leakage_metric_states(ints, dens, monomer_charges, target_multiplicity, target_state=eval_states,
-                                                 target_charge=target_charge, metric_order=leakage_metric_order,
-                                                 cache=leakage_cache, **approx)
+                E, vecs = get_leakage_metric_states(ints, dens, monomer_charges, target_multiplicity, target_state=eval_states,
+                                                    target_charge=target_charge, metric_order=leakage_metric_order,
+                                                    cache=leakage_cache, ref_vecs=follow, **approx)
             else:
-                E, _ = get_xr_states(ints, dens, ev, monomer_charges, target_multiplicity, target_state=eval_states,
-                                     target_charge=target_charge, leakage_cache=leakage_cache, **approx)
+                E, vecs = get_xr_states(ints, dens, ev, monomer_charges, target_multiplicity, target_state=eval_states,
+                                        target_charge=target_charge, leakage_cache=leakage_cache, ref_vecs=follow, **approx)
+            if ev == 0 and root_following:
+                ref_vecs = vecs
+            vecs = None
             final_en[ev] = np.real(E) + E_nuc
             print(f"final {ev_name(ev)} energy: {final_en[ev]}")
+            if follow is not None:
+                import excitonic
+                lowest_en[ev] = np.real(excitonic.fci.last_lowest) + E_nuc
+                print(f"final {ev_name(ev)} energy (lowest root): {lowest_en[ev]} (weight of the XR[0] vector in the followed "
+                      f"root {np.round(excitonic.fci.last_weights, 4)})")
+                # intruder check (the roots of this diagonalization); only if it warns, the state-space variation
+                warned = False
+                for t, (wt, mix) in enumerate(zip(excitonic.fci.last_weights, excitonic.fci.last_mixing)):
+                    if mix or wt < 0.95:
+                        warned = True
+                        print(f"WARNING: {ev_name(ev)} root {t}: the followed root has an XR[0] weight of {wt:.3f}"
+                              + (", it shares the XR[0] state with the root(s) " + ", ".join(
+                                  f"{dE * 1e6:+.0f} uEh away (weight {w:.3f})" for dE, w in mix) + " (intruder state)" if mix else ""))
+                if warned and state_variation:
+                    from get_xr_result_spin_adapt import get_leakage_metric_H, xr_state_variation
+                    t_var = time.time()
+                    m_ord, l_ord = (leakage_metric_order, 2) if ev == "metric" else (ev, ev)
+                    H1_v, _, parts = get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity,
+                                                          target_charge=target_charge, metric_order=m_ord, leakage_order=l_ord,
+                                                          cache=leakage_cache, return_parts=True, **approx)
+                    var, n_eval, cases = xr_state_variation(H1_v, parts, dens, monomer_charges, target_charge, target_multiplicity,
+                                                     eval_states, ref_vecs, E)
+                    H1_v = parts = None
+                    if var is not None:
+                        txt = ", ".join(f"{a * 1e6:+.0f} ... {b * 1e6:+.0f}" for a, b in zip(*var))
+                        print(f"{ev_name(ev)}: dropping 1-2 states per sector ({n_eval} evaluations, one sector of one fragment "
+                              f"each, no reoptimization) varies the target by {txt} uEh ({time.time() - t_var:.1f} s)")
+                        n_show = len(cases) if os.environ.get("XR_STATE_VARIATION_ALL") == "1" else 2
+                        for f_, sec, k, d in sorted(cases, key=lambda c: -np.abs(c[3]).max())[:n_show]:
+                            print(f"    (largest: fragment {f_}, sector (charge, multiplicity) {sec}, {k} state(s) dropped: "
+                                  f"{', '.join(f'{x * 1e6:+.0f}' for x in d)} uEh)")
             memory_report(f"after {ev_name(ev)}", hummr_fragments())
-        dens = terms = approx = leakage_cache = None
+        dens = terms = approx = leakage_cache = ref_vecs = None
         if all(spaces[ev][1] is not sub_states for ev in evaluations if spaces[ev][0] != label):
             terms_of.pop(id(sub_states), None)    # (5 matrices of the dimer dimension squared, not needed any more)
     if pair_export is not None:

@@ -1021,3 +1021,94 @@ def bridge_energies(S, H, roots, root_following=True, verbose=True):
                   f"the real eigenvalues (weights of the XR[0] target vectors {np.round(weights[n], 3)}) instead of the "
                   f"lowest ones {lowest} (spurious roots of an indefinite S^[{n}])")
     return energies, weights
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# diagnostics of the bridge energies: intruder states and the sensitivity to the fragment state space
+# ---------------------------------------------------------------------------------------------------------------------
+
+def bridge_diagnostics(S, H, labels, roots, energies, window=0.02, mix_thresh=0.05, min_weight=0.95, drops=(1, 2),
+                       sens_thresh=1e-4, max_dim=4000):
+    """
+    Two checks of E(n) (bridge_energies with root following), printed as they are seen (energies in uEh); the
+    state-space variation (minutes for ~1000 product states) only if the intruder check (one diagonalization per order)
+    warns:
+    intruders: for n >= 1 every real root within window (Eh) of the followed one with a weight of the XR[0] target vector
+        (S_0 metric, as bridge_energies) above mix_thresh, or a followed root with a weight below min_weight: the
+        physical state is then shared with an intruder (Be2 cc-pVTZ K = 1 3.1 A, XR[2]: weights 0.91 / 0.14 at -875 /
+        -7526 uEh vs FCI);
+    state-space sensitivity: E(n) after dropping the last k = drops states of one sector of one fragment (each sector of
+        each fragment separately, every sector keeps one state; no reoptimization, i.e. the rows and columns of those
+        product states removed); a WARNING if E(n >= 1) varies by more than sens_thresh (Eh).  An ill-conditioned weak
+        series (S^[n] relative to S^(0) indefinite or nearly singular) amplifies the state-space differences between
+        neighbouring geometries (Be2 K = 1 XR[2]: 2.7 A -1.2 ... +6.4 mEh, 3.2 A -8 ... +6 uEh).
+    labels: per product state (charge A, mult A, i_A, charge B, mult B, i_B) (the "products" of bridge_out).
+    Skipped (printed) for more than max_dim product states.  Returns {n: (min, max) of the variation of E(n)} (Eh).
+    """
+    from scipy.linalg import eig
+    roots = list(roots)
+    labels = np.asarray(labels)
+    D = S[0].shape[0]
+    # intruders
+    w0, V0 = eig(H[0], S[0])
+    real0 = np.flatnonzero(np.isfinite(w0) & (np.abs(w0.imag) < 1e-8 * max(1.0, np.nanmax(np.abs(w0[np.isfinite(w0)].real)))))
+    real0 = real0[np.argsort(w0[real0].real)]
+    refs = [V0[:, real0[k]].real if k < len(real0) else None for k in roots]
+    warned = False
+    S_n = np.zeros_like(S[0]); H_n = np.zeros_like(S[0])
+    for n in range(len(H)):
+        S_n = S_n + S[n]; H_n = H_n + H[n]
+        if n == 0:
+            continue
+        w, V = eig(H_n, S_n)
+        real = np.flatnonzero(np.isfinite(w) & (np.abs(w.imag) < 1e-8 * max(1.0, np.nanmax(np.abs(w[np.isfinite(w)].real)))))
+        E, V = w[real].real, V[:, real].real
+        norms = np.einsum("ij,ij->j", V, S[0] @ V)
+        for i, c in enumerate(refs):
+            if c is None or not np.isfinite(energies[n][i]):
+                continue
+            wt = (c @ S[0] @ V) ** 2 / (norms * (c @ S[0] @ c))
+            j = int(np.argmin(np.abs(E - energies[n][i])))
+            mixing = [k for k in np.flatnonzero((wt > mix_thresh) & (np.abs(E - E[j]) < window)) if k != j]
+            if mixing or wt[j] < min_weight:
+                warned = True
+                print(f"WARNING: bridge XR[{n}] root {roots[i]}: the followed root has an XR[0] weight of {wt[j]:.3f}"
+                      + (", it shares the XR[0] state with the root(s) " + ", ".join(f"{(E[k] - E[j]) * 1e6:+.0f} uEh away (weight "
+                         f"{wt[k]:.3f})" for k in mixing) + " (intruder state)" if mixing else ""))
+    # state-space sensitivity
+    if not warned:
+        return {}
+    if D > max_dim:
+        print(f"bridge state-space sensitivity: skipped ({D} product states > {max_dim})")
+        return {}
+    sectors = [sorted({(int(c), int(m)) for c, m in labels[:, 3 * f:3 * f + 2]}) for f in (0, 1)]
+    size = [{sec: int(labels[(labels[:, 3 * f] == sec[0]) & (labels[:, 3 * f + 1] == sec[1]), 3 * f + 2].max()) + 1
+             for sec in sectors[f]} for f in (0, 1)]
+    var = {n: [] for n in range(len(H))}
+    n_eval = 0
+    for f in (0, 1):
+        for sec in sectors[f]:
+            for k in drops:
+                if size[f][sec] - k < 1:
+                    continue
+                drop = (labels[:, 3 * f] == sec[0]) & (labels[:, 3 * f + 1] == sec[1]) & (labels[:, 3 * f + 2] >= size[f][sec] - k)
+                keep = np.flatnonzero(~drop)
+                ix = np.ix_(keep, keep)
+                E_k, _ = bridge_energies([s[ix] for s in S], [h[ix] for h in H], roots, verbose=False)
+                n_eval += 1
+                for n in range(len(H)):
+                    var[n].append(E_k[n] - energies[n])
+    if not n_eval:
+        return {}
+    out = {}
+    drops_txt = "-".join(str(k) for k in drops)
+    for n in range(len(H)):
+        d = np.array(var[n])                  # (evaluations, roots)
+        lo, hi = np.nanmin(d, axis=0), np.nanmax(d, axis=0)
+        out[n] = (lo, hi)
+        txt = ", ".join(f"{a * 1e6:+.0f} ... {b * 1e6:+.0f}" for a, b in zip(lo, hi))
+        big = n >= 1 and np.nanmax(np.abs(d)) > sens_thresh
+        print(f"{'WARNING: ' if big else ''}bridge XR[{n}]: dropping {drops_txt} states per sector ({n_eval} evaluations, one "
+              f"sector of one fragment each, no reoptimization) varies the target by {txt} uEh"
+              + (" (the weak series amplifies differences of the fragment state space)" if big else ""))
+    return out

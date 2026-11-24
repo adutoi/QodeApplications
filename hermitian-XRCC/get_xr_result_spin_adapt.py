@@ -387,8 +387,62 @@ def overlap_terms(ints, dens, monomer_charges, target_multiplicity, max_order, o
         terms[k] = XR_term.dimer_matrix(S_blocks[id(symm_ints)], diagrams, (0, 1), dimer_sectors, t, symmetric=True)
     return terms
 
+def target_pairs(dens, monomer_charges, target_charge, target_multiplicity):
+    """the sector pairs ((chg0, mult0), (chg1, mult1)) of the dimer-sector ordering (dimer_sector_list) with the total charge
+    target_charge and multiplicities coupling to target_multiplicity: the only ones that contribute to the target states;
+    XR_term.dimer_matrix over this list gives the target block (target_block) of the matrix of all sector pairs"""
+    return [((c0, m0), (c1, m1)) for (c0, m0), (c1, m1) in dimer_sector_list(dens, monomer_charges)
+            if c0 + c1 == target_charge and multiplicities_couple(m0, m1, target_multiplicity)]
+
+def target_product_index(dens, monomer_charges, pairs):
+    """the product-basis index (local ordering of local_sectors, fragment-0 index major, as excitonic.fci) of every row of
+    the dimer-sector ordering of the sector pairs (for pair: for state0: for state1)"""
+    sectors = [{(chg, mult): sl for chg, mult, sl in local_sectors(rho['n_states'], monomer_charges[m])} for m, rho in enumerate(dens)]
+    nB = sum(sl.stop - sl.start for sl in sectors[1].values())
+    if not pairs:
+        return numpy.zeros(0, int)
+    return numpy.concatenate([(numpy.arange(sectors[0][s0].start, sectors[0][s0].stop)[:, None] * nB
+                               + numpy.arange(sectors[1][s1].start, sectors[1][s1].stop)[None, :]).ravel() for s0, s1 in pairs])
+
+def target_S_key(target_charge, target_multiplicity, k):
+    """the key of the target-block order-k overlap term (target_S_term) in the shared terms dicts"""
+    return ("target", target_charge, target_multiplicity, k)
+
+def target_S_term(S_blocks, dens, monomer_charges, target_multiplicity, target_charge, k, timings):
+    """
+    the order-k term of the product-state overlap S2 (k = 0: the identity) only in the target block (target_block: total
+    charge target_charge, multiplicities coupling to target_multiplicity), rows in the dimer-sector ordering restricted to
+    the block; built sector block by sector block through the sink of XR_term.dimer_matrix (only the target sector pairs
+    are evaluated, no matrix of all sector pairs), in the workers of bridge_parallel if they are enabled (each worker
+    fills the blocks it owns, the partial matrices are summed)
+    """
+    pairs = target_pairs(dens, monomer_charges, target_charge, target_multiplicity)
+    diagrams = {0: D.S0[0]} if k == 0 else {2: D.S2[k]}
+    # (the dimer-sector ordering of the target pairs alone is the target-block ordering of the full one)
+    return _matrix_in_workers(lambda: XR_term.dimer_matrix(S_blocks, diagrams, (0, 1), pairs, timings, symmetric=True),
+                              f"S2 order {k} (target block)")
+
+def subset_overlap_terms(terms, n_states, keep, monomer_charges):
+    """
+    the overlap terms of a state space reduced to the states keep[frag] (boolean masks over the local states of fragment
+    frag) of the state space with n_states[frag] ({chg: {mult: n}}): principal submatrices (orthonormal fragment states)
+    of the full terms (int keys, dimer-sector ordering of all sector pairs) and of the target-block ones (target_S_key).
+    The one place that knows the layout of both (the overlap truncation of the workflows).
+    """
+    labels = dimer_labels(n_states, monomer_charges)
+    rows = keep[0][labels[:, 0]] & keep[1][labels[:, 1]]
+    pseudo = [{"n_states": n_states[frag]} for frag in range(2)]
+    new = {}
+    for k, term in terms.items():
+        if isinstance(k, tuple) and k[0] == "target":
+            r = rows[target_block(pseudo, dimer_sector_list(pseudo, monomer_charges), k[1], k[2])]
+        else:
+            r = rows
+        new[k] = term[numpy.ix_(r, r)]
+    return new
+
 def overlap_matrices(ints, dens, monomer_charges, target_multiplicity, target_charge=0, orders=(1, 2, 3), order_ints=None,
-                     terms=None):
+                     terms=None, return_getter=False):
     """
     ({n: S2^[n]}, labels): the product-state overlap S2 with the S expansion up to order n for the requested orders, in
     the target block (target_block), and for every row the local state indices (i0, i1) of the two fragments in the
@@ -399,15 +453,37 @@ def overlap_matrices(ints, dens, monomer_charges, target_multiplicity, target_ch
     times more (without the pair compression of the orders 3 and 4).  For a subset of the (orthonormal) fragment states,
     S2^[n] is the principal submatrix of the rows whose local states are both kept.
     """
-    terms = overlap_terms(ints, dens, monomer_charges, target_multiplicity, max(orders), order_ints, terms)
     labels = dimer_labels([rho['n_states'] for rho in dens], monomer_charges)
-    mask = target_block(dens, dimer_sector_list(dens, monomer_charges), target_charge, target_multiplicity)
+    dimer_sectors = dimer_sector_list(dens, monomer_charges)
+    mask = target_block(dens, dimer_sectors, target_charge, target_multiplicity)
+    terms = {} if terms is None else terms
+    # (the order-k terms only in the target block, target_S_term: neither the matrices of all sector pairs nor their
+    #  products are formed; Cu2O2 {Cu-O2}|{Cu} with ~45k product states: > 100 GB for the full terms of the orders 0 ... 3.
+    #  They are kept in terms under the keys target_S_key, shared with the overlap truncation (inherit_terms) and the
+    #  metric of the leakage form; the full terms of an int key, if a caller provides them, are sliced instead)
+    order_ints_ = dict(order_ints or {})
+    missing = [k for k in range(max(orders) + 1) if k not in terms and target_S_key(target_charge, target_multiplicity, k) not in terms]
+    t = timer()
+    S_blocks = {}
+    for k in missing:
+        symm_ints = order_ints_.get(k, ints)[0]
+        if id(symm_ints) not in S_blocks:
+            S_blocks[id(symm_ints)] = S_term_blocks(dens, symm_ints, t, t, target_multiplicity)
+        terms[target_S_key(target_charge, target_multiplicity, k)] = target_S_term(
+            S_blocks[id(symm_ints)], dens, monomer_charges, target_multiplicity, target_charge, k, t)
+    S_blocks = None
+    def get(n):
+        return terms[n][numpy.ix_(mask, mask)] if n in terms else terms[target_S_key(target_charge, target_multiplicity, n)]
+    if return_getter:
+        return get, labels[mask]
     matrices, S2 = {}, None
     for n in range(max(orders) + 1):
-        term = terms[n][numpy.ix_(mask, mask)]
-        S2 = term if S2 is None else S2 + term
+        if S2 is None:
+            S2 = get(n).copy()
+        else:
+            S2 += get(n)
         if n in orders:
-            matrices[n] = 0.5 * (S2 + S2.T)
+            matrices[n] = S2 if n == max(orders) else S2.copy()    # (the terms are symmetric, symmetric builds)
     return matrices, labels[mask]
 
 def overlap_spectra(ints, dens, monomer_charges, target_multiplicity, target_charge=0, max_order=3, order_ints=None, terms=None):
@@ -415,13 +491,44 @@ def overlap_spectra(ints, dens, monomer_charges, target_multiplicity, target_cha
     {n: (lowest, largest eigenvalue)} of the product-state overlap S2 with the S expansion up to order n = 1 ...
     max_order, in the target block (see overlap_matrices)
     """
-    matrices, _ = overlap_matrices(ints, dens, monomer_charges, target_multiplicity, target_charge, range(1, max_order + 1),
-                                   order_ints, terms)
+    # (one running sum of the target-block terms, the extreme eigenvalues iteratively: Cu2O2 {Cu-O2}|{Cu} triplet with
+    #  33787 target product states, 9.1 GB per matrix, needed > 100 GB with a symmetrized copy of every order)
+    get, _ = overlap_matrices(ints, dens, monomer_charges, target_multiplicity, target_charge, range(1, max_order + 1),
+                              order_ints, terms, return_getter=True)
     spectra = {}
-    for n, S2 in matrices.items():
-        eigvals = numpy.linalg.eigvalsh(S2)
-        spectra[n] = (eigvals[0], eigvals[-1])
+    S2 = get(0).copy()
+    for n in range(1, max_order + 1):
+        S2 += get(n)
+        spectra[n] = extreme_eigenvalues(S2)
+    S2 = None
     return spectra
+
+def lowest_eigenvalue(S, rows=None, dense_cutoff=2000, n_low=3, tol=1e-8):
+    """the lowest eigenvalue of the principal submatrix S[rows][:, rows] of the symmetric S (rows: boolean mask, None: all):
+    dense for up to dense_cutoff rows, otherwise by Lanczos with products of S itself (no copy of the submatrix)"""
+    idx = numpy.arange(S.shape[0]) if rows is None else numpy.flatnonzero(rows)
+    if len(idx) <= dense_cutoff:
+        return numpy.linalg.eigvalsh(S[numpy.ix_(idx, idx)])[0]
+    import scipy.sparse.linalg as sla
+    if len(idx) == S.shape[0]:
+        op = S
+    else:
+        def mv(x):
+            y = numpy.zeros(S.shape[0], dtype=numpy.result_type(S, x)); y[idx] = numpy.ravel(x)
+            return (S @ y)[idx]
+        op = sla.LinearOperator((len(idx), len(idx)), matvec=mv, dtype=S.dtype)
+    return float(numpy.min(sla.eigsh(op, k=min(n_low, len(idx) - 2), which="SA", tol=tol, return_eigenvectors=False)))
+
+def extreme_eigenvalues(S, n_low=3, dense_cutoff=2000, tol=1e-8):
+    """(lowest, largest) eigenvalue of the symmetric S: dense for up to dense_cutoff rows, otherwise iteratively (Lanczos,
+    scipy.sparse.linalg.eigsh: the n_low lowest and the largest, matrix-vector products only, no copy of S)"""
+    if S.shape[0] <= dense_cutoff:
+        w = numpy.linalg.eigvalsh(S)
+        return w[0], w[-1]
+    import scipy.sparse.linalg as sla
+    low = sla.eigsh(S, k=min(n_low, S.shape[0] - 2), which="SA", tol=tol, return_eigenvectors=False)
+    high = sla.eigsh(S, k=1, which="LA", tol=tol, return_eigenvectors=False)
+    return float(numpy.min(low)), float(numpy.max(high))
 
 def check_overlap(ints, dens, monomer_charges, target_multiplicity, target_charge=0, max_order=3, xr_orders=(1, 2),
                   order_ints=None, terms=None):
@@ -476,7 +583,7 @@ def overlap_truncation(S2, labels, weights, sector_slices, min_eigval, max_weigh
     def lowest(k):
         keep = keep_masks(k)
         rows = keep[0][labels[:, 0]] & keep[1][labels[:, 1]]
-        return numpy.linalg.eigvalsh(S2[numpy.ix_(rows, rows)])[0]
+        return lowest_eigenvalue(S2, rows)
     lo, hi = 0, len(candidates)
     if lowest(lo) >= min_eigval:
         hi = lo
@@ -547,6 +654,47 @@ def _in_workers(fn, label):
 def _matrix_in_workers(fn, label):
     """_in_workers for one dimer matrix (fn: a linear sum of XR_term.dimer_matrix calls only, no products of them)"""
     return _in_workers(lambda: [fn()], label)[0]
+
+def xr_H_lean(dens, monomer_charges):
+    """True if the dense dimer matrices of all sector pairs (get_xr_H) would exceed XR_H_LEAN_GB (default 4) per matrix,
+    so that the solvers use get_xr_H0_target instead"""
+    n = [sum(sl.stop - sl.start for _, _, sl in local_sectors(rho['n_states'], monomer_charges[m])) for m, rho in enumerate(dens)]
+    return 8.0 * (n[0] * n[1]) ** 2 > float(os.environ.get("XR_H_LEAN_GB", "4")) * 1e9
+
+def get_xr_H_target(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge, **leakage_kw):
+    """
+    H1 and the dimer term of XR[xr_order] only in the product states of the target charge and spin (target_pairs): H2 as
+    excitonic.IndexedBlock (matrix in the dimer-sector ordering of the target pairs, product indices
+    target_product_index), for excitonic.fci / get_xr_states_from_H.  Neither a matrix of all sector pairs nor a
+    reordered copy is formed (Cu2O2 {Cu-O2}|{Cu}: 114k product states, 34k in the target block).  XR[0]: one pass of
+    XR_term.dimer_matrix over the target pairs; XR[n >= 1]: the leakage form in target mode (get_leakage_metric_H with
+    target_charge, identical to get_xr_H for exact integrals; leakage_kw: its further options).
+    """
+    if xr_order >= 1:
+        return get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, target_charge=target_charge,
+                                    metric_order=xr_order, leakage_order=xr_order, **leakage_kw)
+    diag_timer, precon_timer, matrix_timer = timer(), timer(), timer()
+    symm_ints, bior_ints, nuc_rep = ints
+    contract_cache = precontract_S(dens, symm_ints, precon_timer)
+    blk = lambda integrals, diagrams: diagrammatic_expansion.blocks(densities=dens, integrals=integrals, diagrams=diagrams,
+                                                                    contract_cache=contract_cache, timings=diag_timer,
+                                                                    precon_timings=precon_timer, target_multiplicity=target_multiplicity)
+    ST = blk(struct(S=symm_ints.S, T=bior_ints.T), ST_diagrams)
+    SU = blk(struct(S=symm_ints.S, U=bior_ints.U), SU_diagrams)
+    SV = blk(struct(S=symm_ints.S, V=bior_ints.V), SV_diagrams)
+    frag_sectors = [[(chg, mult) for chg, mult, _ in local_sectors(rho['n_states'], monomer_charges[m])] for m, rho in enumerate(dens)]
+    H1 = [XR_term.monomer_matrix(ST, {1: D.ST1[0]}, m, frag_sectors[m], matrix_timer)
+          + XR_term.monomer_matrix(SU, {1: D.SU1[0]}, m, frag_sectors[m], matrix_timer)
+          + XR_term.monomer_matrix(SV, {1: D.SV1[0]}, m, frag_sectors[m], matrix_timer) for m in [0, 1]]
+    pairs = target_pairs(dens, monomer_charges, target_charge, target_multiplicity)
+    H2 = _matrix_in_workers(lambda: XR_term.dimer_matrix([(ST, {2: D.ST2[0]}), (SU, {2: D.SU2[0]}), (SV, {2: D.SV2[0]})], None,
+                                                         (0, 1), pairs, matrix_timer), "XR[0] dimer terms (target block)")
+    return H1, excitonic.IndexedBlock(H2, target_product_index(dens, monomer_charges, pairs), owned=True)
+
+def get_xr_H0_target(ints, dens, monomer_charges, target_multiplicity, target_charge):
+    """(deprecated) get_xr_H_target of XR[0], returned as H1, H2 block, its index array"""
+    H1, H2 = get_xr_H_target(ints, dens, 0, monomer_charges, target_multiplicity, target_charge)
+    return H1, H2.matrix, H2.index
 
 def get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=None):
     """
@@ -683,10 +831,15 @@ def product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity
     return numpy.array([chg0 + chg1 == target_charge and multiplicities_couple(mult0, mult1, target_multiplicity)
                         for chg0, mult0 in frag_states[0] for chg1, mult1 in frag_states[1]])
 
-def get_xr_states_from_H(H1, H2, target_state=0, basis_mask=None):
+def get_xr_states_from_H(H1, H2, target_state=0, basis_mask=None, ref_vecs=None, coupling_masked=False):
+    """ref_vecs: optional root following (excitonic.fci): the roots with the largest weights of these vectors (e.g. the
+    XR[0] eigenvectors of the same state space) instead of the lowest ones"""
     out = struct(log=qode.util.textlog(echo=True))
     diagonalizer_timer = timer()
-    E, T = excitonic.fci((H1,[[None,H2],[None,None]]), out, diagonalizer_timer, target_state=target_state, basis_mask=basis_mask)
+    if isinstance(H2, excitonic.IndexedBlock):
+        basis_mask = H2.index        # (the target product states, in the order of the block: no reordered copy)
+    E, T = excitonic.fci((H1,[[None,H2],[None,None]]), out, diagonalizer_timer, target_state=target_state, basis_mask=basis_mask,
+                         ref_vecs=ref_vecs, coupling_masked=coupling_masked)
     out.log("\nTotal Excitonic Energy (without nuc_rep) = ", E)
     return E, T
 
@@ -698,24 +851,31 @@ def xr_approximated(xr_order, leakage_ints=None, metric_ints=None, leakage_v_thr
 
 def get_xr_states(ints, dens, xr_order, monomer_charges, target_multiplicity, target_state=0, target_charge=0,
                   leakage_ints=None, metric_ints=None, leakage_v_thresh=None, metric_terms=None, leakage_pair_slots=2.5,
-                  leakage_cache=None):
+                  leakage_cache=None, ref_vecs=None):
     """
     XR[xr_order] energies and states.  If one of the approximations leakage_ints (orders k <= xr_order), metric_ints
     (orders k <= xr_order) or leakage_v_thresh (xr_order 2) applies (xr_approximated), XR[n] is evaluated in the
     equivalent leakage form H0 + (S2^[n])^-1 L^[n] (get_leakage_metric_H with metric_order = leakage_order = n, which
-    is identical to get_xr_H for exact integrals), otherwise with get_xr_H.  metric_terms, leakage_pair_slots: see
+    is identical to get_xr_H for exact integrals); since 2026-11-24 every XR[n >= 1], and with a target_charge every
+    order is built only in the target product states (get_xr_H_target).  metric_terms, leakage_pair_slots: see
     get_leakage_metric_H.  leakage_cache: a dict shared by the evaluations of several orders in the same state space
     (get_leakage_metric_H cache); with it, XR[1] is evaluated in the leakage form as well, so that XR[2] reuses its
-    H0, L^[1] and S2 terms.
+    H0, L^[1] and S2 terms.  ref_vecs: root following, see get_xr_states_from_H.
     """
-    if xr_approximated(xr_order, leakage_ints, metric_ints, leakage_v_thresh) or (leakage_cache is not None and xr_order >= 1):
+    # (XR[n >= 1] always in the leakage form, identical for exact integrals: with target_charge it is built and inverted
+    #  in the target block only, get_leakage_metric_H, instead of the inverse of the S2 of all sector pairs of get_xr_H)
+    if xr_order >= 1:
         return get_leakage_metric_states(ints, dens, monomer_charges, target_multiplicity, target_state=target_state,
                                          target_charge=target_charge, metric_order=xr_order, leakage_order=xr_order,
                                          leakage_ints=leakage_ints, metric_ints=metric_ints, leakage_v_thresh=leakage_v_thresh,
-                                         metric_terms=metric_terms, leakage_pair_slots=leakage_pair_slots, cache=leakage_cache)
+                                         metric_terms=metric_terms, leakage_pair_slots=leakage_pair_slots, cache=leakage_cache,
+                                         ref_vecs=ref_vecs)
+    if target_charge is not None:
+        H1, H2 = get_xr_H_target(ints, dens, 0, monomer_charges, target_multiplicity, target_charge)
+        return get_xr_states_from_H(H1, H2, target_state=target_state, ref_vecs=ref_vecs)
     H1, H2 = get_xr_H(ints, dens, xr_order, monomer_charges, target_multiplicity, target_charge=target_charge)
     mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
-    return get_xr_states_from_H(H1, H2, target_state=target_state, basis_mask=mask)
+    return get_xr_states_from_H(H1, H2, target_state=target_state, basis_mask=mask, ref_vecs=ref_vecs)
 
 def _int_difference(A, B, two_electron=False):
     """the integrals A - B (blocked as A, wrapped as in get_ints)"""
@@ -730,8 +890,10 @@ FACTORIZE_V_DIFFERENCE = os.environ.get("XR_FACTORIZE_DV", "1") == "1"
 
 def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, target_charge=None, metric_order=4,
                          leakage_ints=None, metric_ints=None, leakage_v_thresh=None, leakage_order=2, metric_terms=None,
-                         leakage_pair_slots=2.5, cache=None):
+                         leakage_pair_slots=2.5, cache=None, return_parts=False):
     """
+    return_parts: also return the parts of H2 (struct H0, metric, leakage in the dimer-sector ordering, frag_sectors,
+                  dimer_sectors), H2 = H0 + metric^-1 leakage (xr_state_variation)
     H1, H2 (as get_xr_H) of the leakage-metric ansatz
 
         H = H0 + (S2^[metric_order])^-1 L^[leakage_order],    L^[n] = S2H2^[n] - S2^[n] H0
@@ -789,8 +951,11 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
 
     frag_sectors = [[(chg, mult) for chg, mult, _ in local_sectors(rho['n_states'], monomer_charges[m])] for m, rho in enumerate(dens)]
     dimer_sectors = [(sec0, sec1) for sec0 in frag_sectors[0] for sec1 in frag_sectors[1]]
+    # target mode (target_charge given): every dimer matrix only over the sector pairs of the target charge and coupling
+    # multiplicities (target_pairs; their dimer-sector ordering is the target block of the full one), see below
+    work_sectors = dimer_sectors if target_charge is None else target_pairs(dens, monomer_charges, target_charge, target_multiplicity)
     def M(blocks, terms):
-        return XR_term.dimer_matrix(blocks, terms, (0,1), dimer_sectors, matrix_timer)
+        return XR_term.dimer_matrix(blocks, terms, (0,1), work_sectors, matrix_timer)
 
     # the blocks of every set of integrals (compressed ones only enter through their orders), and their terms
     # (the key leaves out leakage_v_thresh, which only enters dL^[2], memoized with it: filtered by the order above,
@@ -817,6 +982,8 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
                                     SV_diff=B(struct(S=S, V=bior_ints.V_diff), SV_diagrams))
         return engines[id(i)]
     def term(i, name, f):
+        if target_charge is not None:
+            name = (name, "target", target_charge, target_multiplicity)
         if (id(i), name) not in memo:
             memo[id(i), name] = f()
         return memo[id(i), name]
@@ -826,20 +993,45 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
             engine(i).S, {0: D.S0[0]} if k == 0 else {2: D.S2[k]}, (0,1), dimer_sectors, matrix_timer, symmetric=True),
             f"S2 order {k}"))
     for k, matrix in (metric_terms or {}).items():
-        if k <= metric_order:
+        if isinstance(k, int) and k <= metric_order:      # (the full terms; the target-block ones below)
             memo[id(metric_ints.get(k, ints)), ("S", k)] = matrix
+    # target mode (target_charge given): S2 conserves the total charge and the sector pairs, which do not couple to
+    # target_multiplicity, only have identity rows in the metric, so the target block of metric^-1 L is exactly
+    # metric_tb^-1 L_tb, and L_tb = S2H2_tb - S_tb H0_tb; only the target blocks of the S2 terms (target_S_term, shared
+    # with overlap_matrices through metric_terms), of L and of the metric are formed and inverted.  Outside the target
+    # block H2 is H0 alone (these product states are outside the basis mask of every diagonalization)
+    tb = target_charge is not None
+    if tb:
+        for k in range(metric_order + 1):
+            key = target_S_key(target_charge, target_multiplicity, k)
+            if metric_terms and key in metric_terms:
+                memo[id(metric_ints.get(k, ints)), (("S_tb", k), "target", target_charge, target_multiplicity)] = metric_terms[key]
+    def S_tb(i, k):
+        """the order-k term of S2 in the target block"""
+        def f():
+            T = target_S_term(engine(i).S, dens, monomer_charges, target_multiplicity, target_charge, k, matrix_timer)
+            if metric_terms is not None and i is metric_ints.get(k, ints):
+                metric_terms[target_S_key(target_charge, target_multiplicity, k)] = T
+            return T
+        return term(i, ("S_tb", k), f)
     def H0(i, monomer=True):
         """the XR[0] Hamiltonian (dimer-sector ordering) with or without the monomer terms"""
         e = engine(i)
         def f():
+            # (one pass over the sector blocks for the sum of the three terms: one matrix, not three)
             terms = {1: D.ST1[0], 2: D.ST2[0]} if monomer else {2: D.ST2[0]}
-            H = M(e.ST_bior, terms) + M(e.SU_bior, {k: {1: D.SU1, 2: D.SU2}[k][0] for k in terms})
-            return H + M(e.SV_bior, {k: {1: D.SV1, 2: D.SV2}[k][0] for k in terms})
+            return XR_term.dimer_matrix([(e.ST_bior, terms), (e.SU_bior, {k: {1: D.SU1, 2: D.SU2}[k][0] for k in terms}),
+                                         (e.SV_bior, {k: {1: D.SV1, 2: D.SV2}[k][0] for k in terms})], None, (0,1),
+                                        work_sectors, matrix_timer)
         return term(i, ("H0", monomer), lambda: _matrix_in_workers(f, "H0"))
     def L1(i):
         # (the dimer matrices in the workers first, the products of them afterwards in this process)
-        return term(i, "L1", lambda: _matrix_in_workers(lambda: _s2h2(engine(i), 1, dimer_sectors, matrix_timer), "S2H2^[1]")
-                    - (S_order(i, 0) + S_order(i, 1)) @ H0(i))
+        def f():
+            L = _matrix_in_workers(lambda: _s2h2(engine(i), 1, work_sectors, matrix_timer), "S2H2^[1]")
+            S01 = S_tb(i, 0) + S_tb(i, 1) if tb else S_order(i, 0) + S_order(i, 1)
+            L -= S01 @ H0(i)
+            return L
+        return term(i, "L1", f)
     def dL2(i):
         """L^[2] - L^[1]: only the terms of S2H2 that change from XR[1] to XR[2] (_s2h2), i.e. the order-2 diagrams and
         the orders 0 and 1 with the integrals that change between them (as differences), and S2_(2) H0"""
@@ -866,13 +1058,34 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
                 [(e.B(struct(S=S, T=dT), ST_diagrams), {2: D.ST2[1]}), (e.ST_bior, {2: D.ST2[2]}),
                  (e.B(struct(S=S, U=dU), SU_diagrams), {2: D.SU2[1]}), (e.SU_bior, {2: D.SU2[2]}),
                  (e.B(struct(S=S, V=dV0), SV_diagrams), {1: D.SV1[0], 2: D.SV2[0]}),
-                 (SV_dV1, {2: D.SV2[1]}), (SV_bior, {2: D.SV2[2]})], dimer_sectors, matrix_timer), "dS2H2^[2]")
-            return dS2H2 - S_order(i, 2) @ H0(i)
+                 (SV_dV1, {2: D.SV2[1]}), (SV_bior, {2: D.SV2[2]})], work_sectors, matrix_timer), "dS2H2^[2]")
+            dS2H2 -= (S_tb(i, 2) if tb else S_order(i, 2)) @ H0(i)
+            return dS2H2
         return term(i, ("dL2", repr(leakage_v_thresh)), f)
 
     leakage = L1(leakage_ints.get(1, ints))
     if leakage_order == 2:
         leakage = leakage + dL2(leakage_ints.get(2, ints))
+    if tb:
+        metric = sum(S_tb(metric_ints.get(k, ints), k) for k in range(metric_order + 1))
+        metric = 0.5 * (metric + metric.T)
+        low = numpy.linalg.eigvalsh(metric)[0]
+        if low < S_WARN_THRESH:
+            print(f"WARNING: {'leakage metric' if metric_order > leakage_order else f'XR[{metric_order}] (leakage form)'}: S2^[{metric_order}] is {'indefinite' if low < 0 else 'nearly singular'} "
+                  f"(lowest eigenvalue {low:.5f} in the target block), the energy {'has' if low < 0 else 'may have'} spurious eigenvalues")
+        e = engine(ints)
+        H1 = [  XR_term.monomer_matrix(e.ST_bior, {1: D.ST1[0]}, m, frag_sectors[m], matrix_timer)
+              + XR_term.monomer_matrix(e.SU_bior, {1: D.SU1[0]}, m, frag_sectors[m], matrix_timer)
+              + XR_term.monomer_matrix(e.SV_bior, {1: D.SV1[0]}, m, frag_sectors[m], matrix_timer) for m in [0,1]]
+        H0_dimer = H0(ints, monomer=False)
+        H2 = numpy.linalg.solve(metric, leakage)
+        H2 += H0_dimer
+        index = target_product_index(dens, monomer_charges, work_sectors)
+        if return_parts:
+            return H1, excitonic.IndexedBlock(H2, index, owned=True), \
+                   struct(H0=H0_dimer, metric=metric, leakage=leakage, tb=True, pairs=work_sectors, index=index,
+                          frag_sectors=frag_sectors, dimer_sectors=dimer_sectors)
+        return H1, excitonic.IndexedBlock(H2, index, owned=True)
     metric = sum(S_order(metric_ints.get(k, ints), k) for k in range(metric_order + 1))
     metric = 0.5 * (metric + metric.T)
 
@@ -892,16 +1105,74 @@ def get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, targe
     H1 = [  XR_term.monomer_matrix(e.ST_bior, {1: D.ST1[0]}, m, frag_sectors[m], matrix_timer)
           + XR_term.monomer_matrix(e.SU_bior, {1: D.SU1[0]}, m, frag_sectors[m], matrix_timer)
           + XR_term.monomer_matrix(e.SV_bior, {1: D.SV1[0]}, m, frag_sectors[m], matrix_timer) for m in [0,1]]
-    H2blocked = H0(ints, monomer=False) + numpy.linalg.solve(metric, leakage)
+    H0_dimer = H0(ints, monomer=False)
+    H2blocked = H0_dimer + numpy.linalg.solve(metric, leakage)
+    if return_parts:
+        return H1, _product_ordering(H2blocked, dens, frag_sectors, dimer_sectors), \
+               struct(H0=H0_dimer, metric=metric, leakage=leakage, tb=None, frag_sectors=frag_sectors, dimer_sectors=dimer_sectors)
     return H1, _product_ordering(H2blocked, dens, frag_sectors, dimer_sectors)
+
+
+def xr_state_variation(H1, parts, dens, monomer_charges, target_charge, target_multiplicity, target_state, ref_vecs, energy,
+                       drops=(1, 2)):
+    """
+    the variation of a K = 0 XR energy (leakage form, parts of get_leakage_metric_H(return_parts=True)) with the fragment
+    state space: E after dropping the last k = drops states of one sector of one fragment (each sector of each fragment
+    separately, every sector keeps one state; no reoptimization), with root following (ref_vecs).  Dropping states is
+    exact on the built matrices: the product states are removed from the metric (identity rows and columns), the
+    leakage (zero) and the basis mask, so that H2 = H0 + metric^-1 leakage is the one of the smaller state space.
+    Returns (min, max) of E - energy (per target root), the number of evaluations and the cases [(fragment, sector,
+    k, E - energy)].
+    """
+    frag_sectors, dimer_sectors = parts.frag_sectors, parts.dimer_sectors
+    target = getattr(parts, "pairs", None) is not None      # (target mode of get_leakage_metric_H: the target pairs only)
+    rows_sectors = parts.pairs if target else dimer_sectors
+    blocked = [(m0, s0, m1, s1) for m0, m1 in rows_sectors for s0 in range(dens[0]['n_states'][m0[0]][m0[1]])
+               for s1 in range(dens[1]['n_states'][m1[0]][m1[1]])]
+    frag_states = [[(sec, i) for sec in frag_sectors[m] for i in range(rho['n_states'][sec[0]][sec[1]])] for m, rho in enumerate(dens)]
+    mask0 = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
+    out = struct(log=lambda *a, **k: None)
+    diffs, n_eval, cases = [], 0, []
+    for f in (0, 1):
+        for sec in frag_sectors[f]:
+            n = dens[f]['n_states'][sec[0]][sec[1]]
+            for k in drops:
+                if n - k < 1:
+                    continue
+                gone = lambda key, i: key == sec and i >= n - k
+                rm = numpy.array([gone(b[2 * f], b[2 * f + 1]) for b in blocked], dtype=bool)
+                if not rm.any():
+                    continue
+                metric = parts.metric.copy(); leakage = parts.leakage.copy()
+                metric[rm, :] = 0; metric[:, rm] = 0; metric[rm, rm] = 1
+                leakage[rm, :] = 0; leakage[:, rm] = 0
+                H2b = numpy.linalg.solve(metric, leakage); H2b += parts.H0
+                if target:
+                    keep = ~rm
+                    H2 = excitonic.IndexedBlock(H2b[numpy.ix_(keep, keep)], parts.index[keep], owned=True)
+                    H2b = None
+                    E, _ = excitonic.fci((H1, [[None, H2], [None, None]]), out, timer(), target_state=target_state,
+                                         ref_vecs=ref_vecs)
+                else:
+                    H2 = _product_ordering(H2b, dens, frag_sectors, dimer_sectors); H2b = None
+                    rm_p = numpy.array([gone(*a if f == 0 else b) for a in frag_states[0] for b in frag_states[1]])
+                    E, _ = excitonic.fci((H1, [[None, H2], [None, None]]), out, timer(), target_state=target_state,
+                                         basis_mask=mask0 & ~rm_p, ref_vecs=ref_vecs)
+                diffs.append(numpy.atleast_1d(numpy.real(E) - numpy.real(energy)))
+                cases.append((f, sec, k, diffs[-1]))
+                n_eval += 1
+    if not diffs:
+        return None, 0, []
+    d = numpy.array(diffs)
+    return (d.min(0), d.max(0)), n_eval, cases
 
 def get_leakage_metric_states(ints, dens, monomer_charges, target_multiplicity, target_state=0, target_charge=0, metric_order=4,
                               leakage_ints=None, metric_ints=None, leakage_v_thresh=None, leakage_order=2, metric_terms=None,
-                              leakage_pair_slots=2.5, cache=None):
-    """get_xr_states for the leakage-metric Hamiltonian (get_leakage_metric_H)"""
+                              leakage_pair_slots=2.5, cache=None, ref_vecs=None):
+    """get_xr_states for the leakage-metric Hamiltonian (get_leakage_metric_H); ref_vecs: see get_xr_states_from_H"""
     H1, H2 = get_leakage_metric_H(ints, dens, monomer_charges, target_multiplicity, target_charge=target_charge,
                                   metric_order=metric_order, leakage_ints=leakage_ints, metric_ints=metric_ints,
                                   leakage_v_thresh=leakage_v_thresh, leakage_order=leakage_order, metric_terms=metric_terms,
                                   leakage_pair_slots=leakage_pair_slots, cache=cache)
     mask = product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity)
-    return get_xr_states_from_H(H1, H2, target_state=target_state, basis_mask=mask)
+    return get_xr_states_from_H(H1, H2, target_state=target_state, basis_mask=mask, ref_vecs=ref_vecs)
