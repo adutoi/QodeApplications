@@ -19,8 +19,8 @@
 """
 Selection of the CI spaces of the fragments for XR with hummr's HCI.
 
-Per fragment and (charge, multiplicity) sector, several independent HCI selections (standalone hummr runs, none
-starting from the space of another one) are combined into one union of configurations (CFGs):
+Per fragment and (charge, multiplicity) sector, several HCI selections (standalone hummr runs; by default each one after the
+first starts from the union selected so far, see select_spaces seed_runs) are combined into one union of configurations (CFGs):
     - the bare, isolated fragment (internal correlation, separated-fragment limit),
     - point charges for the charge-transfer partner: the opposite charge of the sector on every neighbouring
       fragment (one run per neighbour), and the atomic partial charges of the neutral neighbours for the neutral
@@ -77,7 +77,7 @@ def _get_keyword(lines, keyword):
     return None
 
 def selection_input(base_blocks, charge, mult, n_roots, epsilon, cfgs_out, point_charge_file=None, field=None,
-                    hci_options=None):
+                    hci_options=None, cfgs_in=None):
     """
     blocks of the hummr input of one selection run: the base input (frozen core and active space as for XR), for the
     sector (charge, mult) with HCI (threshold epsilon) at fixed orbitals, optionally with point charges or a field
@@ -100,8 +100,9 @@ def selection_input(base_blocks, charge, mult, n_roots, epsilon, cfgs_out, point
     _set_keyword(casscf, "NRoots", n_roots)
     _set_keyword(casscf, "CISolver", "HCI")
     _set_keyword(casscf, "MaxIter", 0)
+    _set_keyword(casscf, "FinalFockians", "false")   # (only the CFGs are needed: no generalized Fockians)
     _set_keyword(ci, "EpsilonHCI", f"{epsilon:.3e}")
-    _set_keyword(ci, "HCICFGsFname", None)
+    _set_keyword(ci, "HCICFGsFname", cfgs_in)     # (starting CFGs, the selection iterates from there)
     _set_keyword(ci, "HCIWriteCFGsFname", cfgs_out)
     for keyword, value in (hci_options or {}).items():
         _set_keyword(ci, keyword, value)
@@ -155,7 +156,8 @@ def selection_runs(sector, environments, field_strength, include_fields=True, fi
     return [(f"c{charge}_m{mult}_{name}", charges, field) for name, charges, field in runs]
 
 def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_strength=1e-3, scratch_dir="selection",
-                  hummr_exe=None, hci_options=None, include_fields=True, field_axes="xyz", field_signs=(+1, -1)):
+                  hummr_exe=None, hci_options=None, include_fields=True, field_axes="xyz", field_signs=(+1, -1),
+                  seed_runs=True):
     """
     Union of the independent HCI selections (see module docstring) for every sector of one (unique) fragment.
     input_file:     hummr input of the fragment (orbital guess, basis, frozen core/active space as for XR)
@@ -170,6 +172,10 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                     along z has no matrix elements within the active space (field_axes="xy"); a centrosymmetric
                     fragment: -F gives the CFGs of +F (field_signs=(+1,)).  (Naphthalene and anthracene, eps 1e-4: the
                     -x, -y, +z and -z runs add no CFG in any sector.)
+    seed_runs:      every run of a sector after the first one starts from the union selected so far (HCICFGsFname)
+                    instead of the HF/guess configurations, which saves most of its selection iterations; the
+                    union is the same up to CFGs near the threshold (a seeded run keeps exploring from the larger
+                    space), False: independent runs
     Returns {charge: {mult: set of CFGs}} and writes the unions to <scratch_dir>/union_c<charge>_m<mult>.cfgs
     (to be read with HCICFGsFname).
     """
@@ -178,8 +184,21 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
     hummr_exe = hummr_exe or default_hummr_exe()
     base_blocks = read_blocks(input_file)
     selected = {}
+    block = {name.lower(): lines for name, lines in base_blocks}
+    n_orb, n_el0 = int(_get_keyword(block["casscf"], "NOrb")[0]), int(_get_keyword(block["casscf"], "NEl")[0])
+    charge0 = int((_get_keyword(block["general"], "Charge") or ["0"])[0])
     for charge, mults in sectors.items():
         for mult in mults:
+            n_el = n_el0 - (charge - charge0)
+            if n_full_csfs(n_orb, n_el, mult) <= n_roots[charge][mult]:
+                # (no more CSFs than roots: nothing to select, and hummr's HCI refuses to start; the full space)
+                union = full_cfgs(n_orb, n_el, mult)
+                print(f"selection c{charge}_m{mult}: full space ({len(union)} CFGs, "
+                      f"{n_full_csfs(n_orb, n_el, mult)} CSFs <= {n_roots[charge][mult]} roots), no selection run",
+                      flush=True)
+                (scratch_dir / f"union_c{charge}_m{mult}.cfgs").write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
+                selected.setdefault(charge, {})[mult] = union
+                continue
             union = set()
             for name, charges, field in selection_runs((charge, mult), environments, field_strength, include_fields,
                                                        field_axes, field_signs):
@@ -188,8 +207,13 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                     point_charge_file = f"{name}.pc"
                     (scratch_dir / point_charge_file).write_text(
                         "".join(f"{q:.10f} {x:.10f} {y:.10f} {z:.10f}\n" for q, (x, y, z) in charges))
+                cfgs_in = None
+                if seed_runs and union:
+                    cfgs_in = f"{name}.seed.cfgs"
+                    (scratch_dir / cfgs_in).write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
                 blocks = selection_input(base_blocks, charge, mult, n_roots[charge][mult], epsilon, f"{name}.cfgs",
-                                         point_charge_file=point_charge_file, field=field, hci_options=hci_options)
+                                         point_charge_file=point_charge_file, field=field, hci_options=hci_options,
+                                         cfgs_in=cfgs_in)
                 cfgs = run_selection(blocks, name, scratch_dir, hummr_exe)
                 print(f"selection {name}: {len(cfgs)} CFGs ({len(cfgs - union)} new)", flush=True)
                 union |= cfgs
@@ -224,6 +248,21 @@ def n_csfs(cfgs, mult):
             k = (n_open - two_s) // 2
             total += comb(n_open, k) - (comb(n_open, k - 1) if k > 0 else 0)
     return total
+
+def n_full_csfs(n_orb, n_el, mult):
+    """number of CSFs of n_el electrons in n_orb orbitals with multiplicity mult (Weyl-Paldus formula)"""
+    from math import comb
+    two_s = mult - 1
+    if n_el < 0 or n_el > 2 * n_orb or two_s > n_el or (n_el - two_s) % 2:
+        return 0
+    return (two_s + 1) * comb(n_orb + 1, (n_el - two_s) // 2) * comb(n_orb + 1, (n_el + two_s) // 2 + 1) // (n_orb + 1)
+
+def full_cfgs(n_orb, n_el, mult):
+    """all CFGs (strings of the orbital occupations 0, 1, 2) of n_el electrons in n_orb orbitals with CSFs of
+    multiplicity mult (for small spaces only: enumerates all occupations)"""
+    from itertools import product
+    return {"".join(map(str, occ)) for occ in product((0, 1, 2), repeat=n_orb)
+            if sum(occ) == n_el and n_csfs(["".join(map(str, occ))], mult) > 0}
 
 def selected_csf_indices(csf_layout, selected):
     """

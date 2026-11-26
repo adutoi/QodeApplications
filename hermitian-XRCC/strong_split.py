@@ -40,6 +40,7 @@ A component is labelled by the path of (orbital, occupation, multiplicity of the
 """
 
 from functools import lru_cache
+import os
 import numpy as np
 from sympy import Rational
 from sympy.physics.quantum.cg import CG
@@ -131,6 +132,30 @@ class StrongSplit(object):
         self.fragment, self.selected = fragment, selected
         self.strong = sorted(strong, reverse=True)                  # the last one first
         self.layout = fragment.csf_layout()
+        self.n_act = next(len(cfg) for by_mult in self.layout.values() for lst in by_mult.values() for cfg, _, _ in lst)
+        self._channels = {}         # (n_a, bra sector, ket sector) -> (rank2, path, restr) of the channel used
+        self.check = os.environ.get("XR_SPLIT_CHECK", "") not in ("", "0")
+    def _channel(self, n_a, bra, ket, want, ket_vec):
+        """the channel (restr_ca, rank2, path) of the annihilation string a (n_a 1) or aa (n_a 2, the rank-0 one)
+        from bra <- ket, found from a density with a single unit bra (cheap)"""
+        key = (n_a, bra, ket)
+        if key not in self._channels:
+            dens = self.fragment.density_sector(0, n_a, 0, bra, ket, [np.eye(self.dim(*bra))[0]],
+                                                [np.asarray(ket_vec, dtype=float)])
+            chans = [ch for ch in dens if want(ch)]
+            if len(chans) != 1:
+                raise RuntimeError(f"expected one channel of {'a' * n_a} for {bra} <- {ket}, found {len(chans)}")
+            ch = chans[0]
+            self._channels[key] = (ch[3], ch[2], list(ch[4][0]) + list(ch[4][1]))
+        return self._channels[key]
+    def _apply(self, n_a, bra, ket, vecs, tensor, want):
+        """(n_states, dim(bra)): the open-bra contraction sum_slots tensor[slots] <k|a..a[slots]|vec> for all CSFs k of
+        bra at once (hummr's sigma route), instead of the densities with one unit bra per CSF of bra"""
+        restr, rank2, path = self._channel(n_a, bra, ket, want, vecs[0])
+        out = self.fragment._engine.contract_density_open(0, n_a, restr, bra[0], bra[1], ket[0], ket[1],
+                                                          [np.ascontiguousarray(v) for v in vecs], True, rank2, path,
+                                                          True, np.ascontiguousarray(tensor, dtype=float))
+        return np.asarray(out, dtype=float).reshape(self.dim(*bra), len(vecs)).T      # (hummr: bra CSF, state)
     def dim(self, chg, mult):
         return sum(n for _, _, n in self.layout[chg][mult])
     def exists(self, chg, mult):
@@ -163,11 +188,14 @@ class StrongSplit(object):
             idx = np.flatnonzero(mask)
             if not len(idx):
                 continue
-            bras = list(np.eye(self.dim(chg + 1, mult_w))[idx])
-            dens = self.fragment.density_sector(0, 1, 0, (chg + 1, mult_w), (chg, mult), bras, list(vecs))
-            if len(dens) != 1:
-                raise RuntimeError(f"expected one channel of a for {(chg + 1, mult_w)} <- {(chg, mult)}, found {len(dens)}")
-            rho = np.asarray(next(iter(dens.values())))[:, :, s]                     # (bra, state)
+            e_s = np.zeros(self.n_act); e_s[s] = 1.0
+            rho = self._apply(1, (chg + 1, mult_w), (chg, mult), vecs, e_s, lambda ch: True)[:, idx].T   # (bra, state)
+            if self.check:
+                bras = list(np.eye(self.dim(chg + 1, mult_w))[idx])
+                dens = self.fragment.density_sector(0, 1, 0, (chg + 1, mult_w), (chg, mult), bras, list(vecs))
+                ref = np.asarray(next(iter(dens.values())))[:, :, s]
+                print(f"XR_SPLIT_CHECK a_{s} {(chg + 1, mult_w)} <- {(chg, mult)}: max |diff| "
+                      f"{np.abs(rho - ref).max():.2e} (max |ref| {np.abs(ref).max():.2e})", flush=True)
             twoSw = mult_w - 1
             if mult_w == mult - 1:
                 coef = -clebsch_gordan(twoSw, twoSw, 1, 1, twoS, twoS)
@@ -179,13 +207,16 @@ class StrongSplit(object):
         if self.exists(chg + 2, mult):
             idx = np.flatnonzero(self.empty_mask(chg + 2, mult, empty))
             if len(idx):
-                bras = list(np.eye(self.dim(chg + 2, mult))[idx])
-                dens = self.fragment.density_sector(0, 2, 0, (chg + 2, mult), (chg, mult), bras, list(vecs))
-                rank0 = [np.asarray(r) for ch, r in dens.items() if ch[2] == 0]
-                if len(rank0) != 1:
-                    raise RuntimeError(f"expected one rank-0 channel of aa for {(chg + 2, mult)} <- {(chg, mult)}")
+                E_ss = np.zeros((self.n_act, self.n_act)); E_ss[s, s] = 1.0
+                aa = self._apply(2, (chg + 2, mult), (chg, mult), vecs, E_ss, lambda ch: ch[2] == 0)[:, idx]  # (state, bra)
+                if self.check:
+                    bras = list(np.eye(self.dim(chg + 2, mult))[idx])
+                    dens = self.fragment.density_sector(0, 2, 0, (chg + 2, mult), (chg, mult), bras, list(vecs))
+                    ref = [np.asarray(r) for ch, r in dens.items() if ch[2] == 0][0][:, :, s, s].T
+                    print(f"XR_SPLIT_CHECK aa_{s}{s} {(chg + 2, mult)} <- {(chg, mult)}: max |diff| "
+                          f"{np.abs(aa - ref).max():.2e} (max |ref| {np.abs(ref).max():.2e})", flush=True)
                 chi = np.zeros((len(vecs), self.dim(chg + 2, mult)))
-                chi[:, idx] = -rank0[0][:, :, s, s].T / np.sqrt(2.0)
+                chi[:, idx] = -aa / np.sqrt(2.0)
                 out[2, mult] = ((chg + 2, mult), chi)
         return out
     def __call__(self, chg, mult, vecs):

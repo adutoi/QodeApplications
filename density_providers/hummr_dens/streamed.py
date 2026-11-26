@@ -103,6 +103,41 @@ KERNEL_MEMO_STATS = {"hits": 0, "stored": 0, "dropped": 0, "too large": 0, "save
 atexit.register(lambda: (KERNEL_MEMO_STATS["hits"] or KERNEL_MEMO_STATS["stored"]) and
                 print(f"KERNEL MEMO at exit: {kernel_memo_summary()}"))
 
+# The density spill: explicit densities (_native) dropped from the LRU cache of a provider are written to disk
+# (SPILL_DIR, one file per sector pair with all its channels, at most SPILL_BYTES in all) and read back instead of
+# being rebuilt by hummr.  The repeats it serves: the bridge's weak terms (once per weak spin S_w and per term class)
+# need the same densities again after the cache has dropped them (7_triplet b-cut K1, weak states up to 96 per
+# sector: 844 builds of 3.3 s on average).  The files are removed with their provider (and at exit).  Off with
+# SPILL_DIR None; the workflows set it (xr_workflow.run_xr density_spill_dir), XR_DENSITY_SPILL_DIR for any run.
+SPILL_DIR = os.environ.get("XR_DENSITY_SPILL_DIR") or None
+SPILL_BYTES = float(os.environ.get("XR_DENSITY_SPILL_GB", "200")) * 1e9
+_spill_bytes = [0]
+NATIVE_STATS = {"builds": 0, "build s": 0.0, "rebuilds": 0, "rebuild s": 0.0, "spilled": 0, "spill write s": 0.0,
+                "reads": 0, "read s": 0.0, "spill full": 0}
+
+def set_density_spill(directory, max_gb=None):
+    """the directory of the density spill (None: off), optionally its limit in GB"""
+    global SPILL_DIR, SPILL_BYTES
+    SPILL_DIR = None if directory is None else os.path.abspath(directory)
+    if max_gb is not None:
+        SPILL_BYTES = float(max_gb) * 1e9
+
+def native_summary():
+    s = NATIVE_STATS
+    return (f"{s['builds']} explicit density builds ({s['build s']:.1f} s; {s['rebuilds']} of them rebuilds, "
+            f"{s['rebuild s']:.1f} s), {s['reads']} read from the spill ({s['read s']:.1f} s; {s['spilled']} written, "
+            f"{s['spill write s']:.1f} s, {_spill_bytes[0] / 1e9:.1f} GB on disk, {s['spill full']} not written: full)")
+
+atexit.register(lambda: NATIVE_STATS["builds"] and print(f"EXPLICIT DENSITIES at exit: {native_summary()}"))
+
+def _remove_spill(files, sizes):
+    for f in files:
+        try:
+            os.remove(f)
+            _spill_bytes[0] -= sizes.get(f, 0)
+        except OSError:
+            pass
+
 def set_kernel_memo_limit(n_bytes):
     """the byte limit of the kernel memo (0 or None: off, the memo is emptied)"""
     global KERNEL_MEMO_BYTES
@@ -315,6 +350,9 @@ class StreamedDensities:
         if memory_budget is not None:
             fragment._engine.set_density_cache_limit(engine_limit(self.memory_budget))
         self._cache, self._cache_bytes = OrderedDict(), 0
+        self._built = set()                           # keys of _native built so far (rebuild statistics)
+        self._spilled, self._spill_sizes = {}, {}     # key -> file of the density spill (see SPILL_DIR)
+        self._spill_finalizer, self._spill_ok, self._owner_pid = None, True, os.getpid()
         self._memo_finalizer = None    # (drops this provider's entries of the kernel memo, see _kernel)
         self._bench_seen = {}
         self._batch_memo, self._batch_recipes, self._batch_bytes = OrderedDict(), {}, 0    # see _kernel_batched
@@ -397,6 +435,9 @@ class StreamedDensities:
         if self.memory_budget is not None:
             clone.memory_budget = self.memory_budget / (1 + getattr(state_window, "MAX_CLONES", 2))
         clone._cache, clone._cache_bytes = OrderedDict(), 0
+        # (windows are short-lived: no spill of their own)
+        clone._built, clone._spilled, clone._spill_sizes = set(), {}, {}
+        clone._spill_finalizer, clone._spill_ok = None, False
         clone._memo_finalizer = None
         clone._batch_memo, clone._batch_recipes, clone._batch_bytes = OrderedDict(), {}, 0
         clone._reuse_cache, clone._reuse_bytes, clone._reuse_pending = OrderedDict(), 0, False
@@ -1112,14 +1153,30 @@ class StreamedDensities:
             if key in cache:
                 cache.move_to_end(key)
                 return cache[key]
-        bra, ket = (self.ket, self.bra) if swapped else (self.bra, self.ket)
-        try:
-            bra_vecs, ket_vecs = bra[bra_sector[0]][bra_sector[1]], ket[ket_sector[0]][ket_sector[1]]
-        except KeyError:
-            raise KeyError(f"no states for the density {name} between {bra_sector} and {ket_sector}")
-        data = self.fragment.density_sector(name.count("c"), name.count("a"), restr, bra_sector, ket_sector,
-                                            bra_vecs, ket_vecs)
-        data = {channel: self._to_cg(name, channel, np.asarray(array)) for channel, array in data.items()}
+        import time
+        t0 = time.perf_counter()
+        if key in self._spilled:
+            import pickle
+            with open(self._spilled[key], "rb") as f:
+                data = pickle.load(f)
+            NATIVE_STATS["reads"] += 1
+            NATIVE_STATS["read s"] += time.perf_counter() - t0
+        else:
+            bra, ket = (self.ket, self.bra) if swapped else (self.bra, self.ket)
+            try:
+                bra_vecs, ket_vecs = bra[bra_sector[0]][bra_sector[1]], ket[ket_sector[0]][ket_sector[1]]
+            except KeyError:
+                raise KeyError(f"no states for the density {name} between {bra_sector} and {ket_sector}")
+            data = self.fragment.density_sector(name.count("c"), name.count("a"), restr, bra_sector, ket_sector,
+                                                bra_vecs, ket_vecs)
+            data = {channel: self._to_cg(name, channel, np.asarray(array)) for channel, array in data.items()}
+            dt = time.perf_counter() - t0
+            NATIVE_STATS["builds"] += 1
+            NATIVE_STATS["build s"] += dt
+            if key in self._built:
+                NATIVE_STATS["rebuilds"] += 1
+                NATIVE_STATS["rebuild s"] += dt
+            self._built.add(key)
         n_bytes = sum(array.nbytes for array in data.values())
         if reuse:
             self._reuse_cache[key] = data
@@ -1131,6 +1188,38 @@ class StreamedDensities:
         self._cache[key] = data
         self._cache_bytes += n_bytes
         while self.memory_budget is not None and self._cache_bytes > EXPLICIT_FRACTION * self.memory_budget and len(self._cache) > 1:
-            _, evicted = self._cache.popitem(last=False)
+            evicted_key, evicted = self._cache.popitem(last=False)
             self._cache_bytes -= sum(array.nbytes for array in evicted.values())
+            self._spill(evicted_key, evicted)
         return data
+
+    def _spill(self, key, data):
+        """writes the dropped explicit densities of one sector pair to the density spill (once per key)"""
+        # (not in forked workers, which may exit without the finalizers: their files would stay)
+        if SPILL_DIR is None or not self._spill_ok or key in self._spilled or os.getpid() != self._owner_pid:
+            return
+        n_bytes = sum(array.nbytes for array in data.values())
+        if _spill_bytes[0] + n_bytes > SPILL_BYTES:
+            NATIVE_STATS["spill full"] += 1
+            return
+        import pickle, time
+        t0 = time.perf_counter()
+        os.makedirs(SPILL_DIR, exist_ok=True)
+        fname = os.path.join(SPILL_DIR, f"dens_{os.getpid()}_{id(self):x}_{len(self._spilled)}.pkl")
+        if self._spill_finalizer is None:
+            self._spill_files = []
+            self._spill_finalizer = weakref.finalize(self, _remove_spill, self._spill_files, self._spill_sizes)  # (also at exit)
+        try:
+            with open(fname, "wb") as f:
+                pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except OSError as err:
+            print(f"WARNING: density spill to {SPILL_DIR} failed ({err}), switched off for this provider", flush=True)
+            self._spill_ok = False
+            _remove_spill([fname], {})
+            return
+        self._spilled[key] = fname
+        self._spill_sizes[fname] = n_bytes
+        self._spill_files.append(fname)
+        _spill_bytes[0] += n_bytes
+        NATIVE_STATS["spilled"] += 1
+        NATIVE_STATS["spill write s"] += time.perf_counter() - t0

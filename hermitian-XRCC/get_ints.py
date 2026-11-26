@@ -339,6 +339,38 @@ def fold_frozen_core(fragments, ints, nuc):
     val_fragments = [valence_fragment(f) for f in fragments]
     return val_fragments, struct(fragments=val_fragments, S=S, T=T, U=U, V=V), nuc_folded
 
+def cached_RI_factors(geometry, basis, aux_basis, C, max_batch_bytes=5e8):
+    """
+    pybind_lible_ints.RI_factors(geometry, basis, aux_basis, C), read from the disk cache if it was computed before for
+    the same geometry, basis sets and orbitals C (to 1e-10): the directory $XR_RI_CACHE_DIR, else $HUMMR_RI_CACHE_DIR
+    (the one of hummr's RI decomposition, see xr_workflow.run_xr), else no cache.  Files ri_B_<sha1>.npy (naux x n x n
+    doubles, e.g. 3.3 GB for 6578 auxiliary functions and 251 orbitals), written to a temporary name and renamed.
+    """
+    import os, hashlib, timeit
+    from qode.atoms.integrals.external_engines import pybind_lible_ints
+    cache_dir = os.environ.get("XR_RI_CACHE_DIR") or os.environ.get("HUMMR_RI_CACHE_DIR")
+    if not cache_dir:
+        return pybind_lible_ints.RI_factors(geometry, basis, aux_basis, C, max_batch_bytes=max_batch_bytes)
+    C = numpy.ascontiguousarray(C, dtype=float)
+    key = hashlib.sha1()
+    for part in ("RI_factors v1", geometry, basis, aux_basis, str(C.shape)):
+        key.update(part.encode() + b"\0")
+    key.update(numpy.round(C, 10).tobytes())
+    path = os.path.join(cache_dir, f"ri_B_{key.hexdigest()[:20]}.npy")
+    if os.path.exists(path):
+        t0 = timeit.default_timer()
+        B = numpy.load(path)
+        print(f"RI factors ({basis} / {aux_basis}): {B.shape[1]} orbitals, read from {path} in "
+              f"{timeit.default_timer() - t0:.1f} s", flush=True)
+        return B
+    B = pybind_lible_ints.RI_factors(geometry, basis, aux_basis, C, max_batch_bytes=max_batch_bytes)
+    os.makedirs(cache_dir, exist_ok=True)
+    tmp = f"{path}.part.{os.getpid()}.npy"
+    numpy.save(tmp, B)
+    os.replace(tmp, path)
+    print(f"RI factors written to {path}", flush=True)
+    return B
+
 def ri_fragment_integrals(fragments, aux_basis, project_core, orthonormalize_valence, fold_core, max_batch_bytes=5e8):
     """
     The fragment-blocked S, T, U, V of the (core-projected) fragment orbitals with the two-electron integrals from RI
@@ -377,8 +409,7 @@ def ri_fragment_integrals(fragments, aux_basis, project_core, orthonormalize_val
     offsets = numpy.cumsum([0] + n_mo[:-1])
     columns = [offsets[m] + numpy.array(keep[m], dtype=int) for m in frag_ids]
     geometry = "".join(AO_integrals._add_fragment(frag.atoms) for frag in fragments)
-    B = pybind_lible_ints.RI_factors(geometry, basis, aux_basis, C[:, numpy.concatenate(columns)],
-                                     max_batch_bytes=max_batch_bytes)
+    B = cached_RI_factors(geometry, basis, aux_basis, C[:, numpy.concatenate(columns)], max_batch_bytes=max_batch_bytes)
     starts = numpy.cumsum([0] + [len(k) for k in keep])
     def orbs(m, local=None):
         """positions of fragment m's kept orbitals (or of the given local positions among them) in B"""

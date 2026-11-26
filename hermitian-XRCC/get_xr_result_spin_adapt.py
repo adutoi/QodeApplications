@@ -840,6 +840,7 @@ def get_xr_states_from_H(H1, H2, target_state=0, basis_mask=None, ref_vecs=None,
         basis_mask = H2.index        # (the target product states, in the order of the block: no reordered copy)
     E, T = excitonic.fci((H1,[[None,H2],[None,None]]), out, diagonalizer_timer, target_state=target_state, basis_mask=basis_mask,
                          ref_vecs=ref_vecs, coupling_masked=coupling_masked)
+    get_xr_states_from_H.last_H1 = H1    # (the fragment Hamiltonians, for the state energies of the decomposition)
     out.log("\nTotal Excitonic Energy (without nuc_rep) = ", E)
     return E, T
 

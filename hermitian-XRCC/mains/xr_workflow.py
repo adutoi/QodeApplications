@@ -73,8 +73,20 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
            bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=1e-4, bridge_projected=True, bridge_root_following=True, bridge_diagnostics=True, root_following=True, state_variation=True, bridge_kernel_memo_gb=None, kernel_memo_gb=0.0, bridge_mixed_memo_gb=None, bridge_mixed_open_gb=None, bridge_mixed_held_gb=None, workers=None, worker_threads=None, hummr_chain_local_max=None, transform_chunks=False, state_chunks=False, target_weights=None, eval_states=None,
            pair_export=None, overlap_only=False,
            fold_core=True, integrals="ri", aux_basis="hummr", monomer=None, frag_name="acene", sectors=None,
-           fragments=None):
+           fragments=None, ri_cache_dir="ri_cache", density_spill_dir="dens_spill"):
     """
+    density_spill_dir:     scratch directory for the explicit densities dropped from the in-memory caches of the
+                           streamed providers (hummr_dens.streamed SPILL_DIR): read back instead of rebuilt by hummr
+                           (the bridge's weak terms need them once per weak spin and term class); the files are
+                           removed with their providers; None or False: rebuilt; XR_DENSITY_SPILL_DIR overrides it,
+                           XR_DENSITY_SPILL_GB limits it (default 200)
+    ri_cache_dir:          the disk cache of the RI integrals (default "ri_cache" in the working directory; a shared
+                           directory reuses them across calculations; None or False: no cache).  hummr's RI
+                           decomposition b^P_munu of every fragment input (the XR fragment engines, the HCI selection
+                           runs, the references; HUMMR_RI_CACHE_DIR, files ri_<hash>.munuP with their .meta check)
+                           and the RI factors B[P, p, q] of the XR integrals (get_ints.cached_RI_factors, keyed by
+                           geometry, basis sets and orbitals) are computed once and read from there afterwards.  An
+                           existing HUMMR_RI_CACHE_DIR in the environment takes precedence.
     fragments:             None (identical fragments: monomer at the origin and displaced by displacement along z, one
                            hummr instance, hummr_input, sectors, frag_name) or two different fragments
                            [{"name": ..., "hummr_input": ..., "atoms": [(symbol, (x, y, z))], "sectors": {chg: [mult]}}]:
@@ -376,6 +388,9 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     """
     if pool not in ("roots", "csf", "none"):
         raise ValueError(f"unknown pool {pool!r}")
+    if ri_cache_dir:
+        # (inherited by the hummr subprocesses, read by the in-process hummr engines and get_ints.cached_RI_factors)
+        os.environ.setdefault("HUMMR_RI_CACHE_DIR", os.path.abspath(ri_cache_dir))
     import bridge_parallel
     if workers is not None or worker_threads is not None:
         bridge_parallel.set_workers(workers if workers is not None else bridge_parallel.workers(), worker_threads)
@@ -386,6 +401,8 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     print(f"hummr chain contractions: thread-local outputs up to {os.environ['HUMMR_CHAIN_LOCAL_MAX']} entries", flush=True)
     import hummr_dens.streamed as streamed_module
     streamed_module.TRANSFORM_CHUNKS = transform_chunks
+    if os.environ.get("XR_DENSITY_SPILL_DIR") is None:
+        streamed_module.set_density_spill(density_spill_dir or None)
     import state_window
     state_window.configure(state_chunks)
     memo_env = os.environ.get("XR_KERNEL_MEMO_GB")
@@ -946,7 +963,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                 print(f"bridge overlap, weak orders {s_orders}: {time.time() - t_s:.1f} s", flush=True)
             weak_dens = None
             print(f"TIMING bridge weak terms (S, H_weak, H_strong): {time.time() - t_weak:.1f} s; kernel memo: "
-                  f"{streamed_module.kernel_memo_summary()}", flush=True)
+                  f"{streamed_module.kernel_memo_summary()}; {streamed_module.native_summary()}", flush=True)
             streamed_module.clear_kernel_memo()
             streamed_module.set_kernel_memo_limit(memo_bytes(kernel_memo_gb))
             for f in uniq:
@@ -991,6 +1008,22 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             if bridge_diagnostics:
                 from bridge_assembly import bridge_diagnostics as diagnose
                 diagnose(out["S"], H, [(kA[0], kA[1], iA, kB[0], kB[1], iB) for kA, iA, kB, iB in products], roots_b, E_roots)
+            try:
+                # the target roots decomposed into the bridge product states (biorthogonal weights in S_n), see xr_decomposition
+                import xr_decomposition
+                from bridge_assembly import bridge_energies as _be
+                lab = np.array([[(kA[0], kA[1], iA), (kB[0], kB[1], iB)] for kA, iA, kB, iB in products])
+                S_n = np.zeros_like(out["S"][0])
+                for n in range(len(H)):
+                    S_n = S_n + out["S"][n]
+                    for r, v in enumerate(_be.last_vectors.get(n, [])):
+                        if v is not None:
+                            xr_decomposition.report(v, lab, M=S_n, names=frag_names, title=f"bridge (K = {bridge_strong}) XR[{n}]"
+                                                    + (f" root {r}" if len(roots_b) > 1 else ""),
+                                                    level="full" if n == len(H) - 1 else "summary")
+                S_n = None
+            except Exception as exc:
+                print(f"bridge decomposition skipped: {type(exc).__name__}: {exc}")
             for n in range(len(H)):
                 E_b = E_roots[n] + E_nuc
                 bridge_en[n] = E_b if np.ndim(eval_states) else E_b[0]
@@ -1289,6 +1322,35 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     memory_report("before the final evaluations", hummr_fragments(), trim=True)
     final_en = {}
     lowest_en = {}
+    def decompose_final(ev, vecs, dens, terms, evs):
+        # the target state(s) decomposed into the fragment states (xr_decomposition): charges, charge/multiplicity
+        # combinations and (for the last order of this state space) the largest product states; biorthogonal weights in
+        # the metric S2^[n] of XR[n] (the cached target-block overlap terms), |c|^2 for XR[0]
+        import xr_decomposition
+        from get_xr_result_spin_adapt import target_pairs, target_product_index, target_S_key, product_basis_mask, get_xr_states_from_H
+        try:
+            secs = [local_sectors(rho['n_states'], monomer_charges[m]) for m, rho in enumerate(dens)]
+            if target_charge is not None:
+                sel = target_product_index(dens, monomer_charges, target_pairs(dens, monomer_charges, target_charge, target_multiplicity))
+            else:
+                sel = np.flatnonzero(product_basis_mask(dens, monomer_charges, target_charge, target_multiplicity))
+            order = leakage_metric_order if ev == "metric" else ev
+            M = None
+            if order != 0:
+                keys = [target_S_key(target_charge, target_multiplicity, k) for k in range(order + 1)]
+                M = [terms[k] for k in keys] if target_charge is not None and all(k in terms for k in keys) else "missing"
+            if isinstance(M, str):
+                print(f"decomposition of {ev_name(ev)}: the overlap terms of the target block are not cached, weights |c|^2")
+                M = None
+            H1 = getattr(get_xr_states_from_H, "last_H1", None)
+            fe = xr_decomposition.fragment_energies(H1, secs) if H1 is not None else None
+            V = np.asarray(vecs).reshape(int(np.prod([max(sl.stop for _, _, sl in s) for s in secs])), -1)
+            for r in range(V.shape[1]):
+                xr_decomposition.report(V[sel, r], xr_decomposition.product_labels(sel, secs), M=M, names=frag_names,
+                                        frag_energies=fe, title=f"{ev_name(ev)}" + (f" root {r}" if V.shape[1] > 1 else ""),
+                                        level="full" if ev == evs[-1] else "summary")
+        except Exception as exc:     # (the analysis must never cost an energy)
+            print(f"decomposition of {ev_name(ev)} skipped: {type(exc).__name__}: {exc}")
     for label in dict.fromkeys(label for label, _ in spaces.values()):
         evs = [ev for ev in evaluations if spaces[ev][0] == label]
         sub_states = spaces[evs[0]][1]
@@ -1326,9 +1388,10 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                                         target_charge=target_charge, leakage_cache=leakage_cache, ref_vecs=follow, **approx)
             if ev == 0 and root_following:
                 ref_vecs = vecs
-            vecs = None
             final_en[ev] = np.real(E) + E_nuc
             print(f"final {ev_name(ev)} energy: {final_en[ev]}")
+            decompose_final(ev, vecs, dens, terms, evs)
+            vecs = None
             if follow is not None:
                 import excitonic
                 lowest_en[ev] = np.real(excitonic.fci.last_lowest) + E_nuc
