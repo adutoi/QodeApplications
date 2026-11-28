@@ -54,6 +54,17 @@ import scipy as sp
 COMPRESS_SVD_MAX_RATIO = 0.5
 # XR_COMPRESS=dense: the former route (the complete eigendecomposition of the dense rho of every sector)
 COMPRESS_DENSE = os.environ.get("XR_COMPRESS", "") == "dense"
+# Davidson sweeps: adaptive residual tolerance per sweep step (XR_DAV_TOL_ADAPT=0: davidson_tol throughout): the
+# early steps change the state spaces far more than a tight residual changes the result, so the tolerance is
+# min(DAV_TOL_LOOSE, sqrt(DAV_TOL_FACTOR x |dE|)) with |dE| the largest change of the target energies in the previous
+# step (DAV_TOL_LOOSE in the first two steps), davidson_tol once |dE| < 10 conv_thresh; the convergence is only
+# accepted after two steps at davidson_tol (the final energies have the full accuracy)
+DAV_TOL_ADAPT = os.environ.get("XR_DAV_TOL_ADAPT", "1") != "0"
+DAV_TOL_LOOSE = float(os.environ.get("XR_DAV_TOL_LOOSE", "1e-3"))
+DAV_TOL_FACTOR = 1e-2
+# XR_DAV_TOL_STEP=f (0 < f < 1): the tolerance falls by at most the factor f per step (a jump from DAV_TOL_LOOSE to
+# davidson_tol costs one long Davidson, e.g. 55 iterations in naphthalene); 0: no limit
+DAV_TOL_STEP = float(os.environ.get("XR_DAV_TOL_STEP", "0"))
 # Davidson sweeps: the densities of the fragment that was not changed by the previous step are reused (before: both
 # fragments rebuilt at every step, ~40-130 s per fragment for anthracene); XR_REUSE_DENS=0 switches it off
 REUSE_DENS = os.environ.get("XR_REUSE_DENS", "1") == "1"
@@ -64,6 +75,35 @@ DAV_MEMMAP = os.environ.get("XR_DAV_MEMMAP") or None    # see davidson
 if MEMDEBUG:
     import tracemalloc
     tracemalloc.start(1)
+
+
+# XR_STAGE_MEM=1: RSS, glibc heap (in use / free in the arenas), hummr's memory_info at the stages of a Davidson sweep
+# step (before/after building H^eff, after its diagonal, the latter also after malloc_trim: freed but unreturned heap)
+STAGE_MEM = os.environ.get("XR_STAGE_MEM", "") == "1"
+
+
+def _stage_mem(stage, frag, emb=None, trim=False):
+    if not STAGE_MEM:
+        return
+    import ctypes
+    from get_xr_result_spin_adapt import _mallinfo2
+    GB = 1e9
+    def rss():
+        with open("/proc/self/status") as f:
+            return {l.split(":")[0]: int(l.split()[1]) * 1024 for l in f if l.startswith(("VmRSS", "VmHWM"))}
+    libc = ctypes.CDLL("libc.so.6"); libc.mallinfo2.restype = _mallinfo2
+    m = libc.mallinfo2(); st = rss()
+    line = (f"STAGEMEM frag {frag} [{stage}]: RSS {st['VmRSS'] / GB:.2f} GB (peak {st['VmHWM'] / GB:.2f}), heap in use "
+            f"{m.uordblks / GB:.2f} GB, free in arenas {m.fordblks / GB:.2f} GB, mmapped {m.hblkhd / GB:.2f} GB")
+    if emb is not None and hasattr(emb.fragment._engine, "memory_info"):
+        info = emb.fragment._engine.memory_info()
+        line += "; hummr " + ", ".join(f"{k} {v / GB:.2f} GB" if k not in ("engines", "intermediate_spaces",
+                                       "intermediate_cfgs", "sparse_blocks", "sparse_sides") else f"{k} {int(v)}"
+                                       for k, v in info.items())
+    print(line, flush=True)
+    if trim:
+        libc.malloc_trim(0)
+        print(f"STAGEMEM frag {frag} [{stage}, after malloc_trim]: RSS {rss()['VmRSS'] / GB:.2f} GB", flush=True)
 
 
 def _memdebug(stage, emb, extra):
@@ -556,7 +596,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     mask[rows, cols] = True
         return mask
 
-    def davidson(emb, x0s, E0s, transpose=False):
+    def davidson(emb, x0s, E0s, transpose=False, tol=None):
         """the lowest len(x0s) (real) eigenpairs of H^eff (transpose: (H^eff)^T, i.e. the left eigenvectors) in the
         allowed sector pairs, ordered by their energy, starting from x0s (non-symmetric block Davidson; the converged
         roots get no further correction vectors).  Returns (thetas, xs) with unit-norm x[p, b]."""
@@ -567,6 +607,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             raise ValueError(f"the embedded problem has {n} dimensions, fewer than the {k} roots solved for")
         diag = emb.diagonal()[mask] if davidson_preconditioner else None
         sigma = emb.sigma_T if transpose else emb.sigma
+        davidson_tol_ = davidson_tol if tol is None else tol
         max_size = min(max(davidson_max_size, 4 * k), n)
         t_dav, t_sig, n_sig = time.time(), 0.0, 0
         def apply(v):
@@ -623,9 +664,9 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             U, WY = V[:m].T @ Y, W[:m].T @ Y
             R = WY - U * thetas
             res = np.linalg.norm(R, axis=0)
-            if np.all(res < davidson_tol):
+            if np.all(res < davidson_tol_):
                 break
-            if m + int(np.sum(res >= davidson_tol)) > max_size:
+            if m + int(np.sum(res >= davidson_tol_)) > max_size:
                 # restart with the current Ritz vectors (orthonormalized, W transformed alike)
                 Q, Rq = np.linalg.qr(U)
                 WQ = WY @ np.linalg.inv(Rq)
@@ -633,7 +674,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 V[:m], W[:m] = Q.T, WQ.T
                 Q = WQ = None
             ts = []
-            for j in np.flatnonzero(res >= davidson_tol):
+            for j in np.flatnonzero(res >= davidson_tol_):
                 if davidson_preconditioner:
                     # diagonal (Davidson) preconditioner, small denominators bounded
                     denom = diag - thetas[j]
@@ -648,7 +689,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 break
         V = W = None
         print(f"Davidson{' (left)' if transpose else ''}: E = {np.array2string(thetas, precision=10)}, residuals "
-              f"{np.array2string(res, precision=2)} after {it + 1} iterations (dimension {n})")
+              f"{np.array2string(res, precision=2)} after {it + 1} iterations (dimension {n}, tolerance {davidson_tol_:.1e})")
         t_tot = time.time() - t_dav
         print(f"TIMING Davidson: {t_tot:.1f} s, {n_sig} sigma {t_sig:.1f} s ({t_sig / max(n_sig, 1):.1f} s each), "
               f"subspace algebra {t_tot - t_sig:.1f} s{' (memmap)' if DAV_MEMMAP else ''}")
@@ -675,10 +716,21 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         # which was ~25 % of the wall time of the naphthalene dimer, cc-pVDZ (10e,10o) fragments); otherwise rho is
         # accumulated and only its largest max_states_per_sector + 1 eigenpairs are computed
         change = {"missing": 0.0, "total": 0.0, "sin": 0.0, "counts": {}}
-        cols = {sec: [np.sqrt(w) * v[rows] for v, _, w in vecs] for sec, rows in emb.rows.items()}
+        def nonzero_cols(block):
+            return block[:, np.flatnonzero(np.any(block != 0, axis=0))]
+        cols = {sec: [nonzero_cols(np.sqrt(w) * v[rows]) for v, _, w in vecs] for sec, rows in emb.rows.items()}
         n_cols = {sec: sum(c.shape[1] for c in cs) for sec, cs in cols.items()}
         rhos = {}
         def add(sec, block):
+            # only the nonzero columns: a dimer term's y[rows] is nonzero only on the other fragment's states of the
+            # b_bra sectors that couple (~8-20 of its dim_b = 56-118 pentacene states); with all columns the X of the
+            # pentacene dimer (4 roots x ~100 terms x ~1e5 rows x dim_b) was 20-40 GB and the runs ran out of memory
+            # after their first Davidson (2026-11-27)
+            nzc = np.flatnonzero(np.any(block != 0, axis=0))
+            if not len(nzc):
+                return
+            if len(nzc) < block.shape[1]:
+                block = block[:, nzc]
             n = emb.rows[sec].stop - emb.rows[sec].start
             if sec not in rhos and not COMPRESS_DENSE and n_cols[sec] + block.shape[1] <= COMPRESS_SVD_MAX_RATIO * n:
                 cols[sec].append(block)
@@ -706,6 +758,8 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             if sec not in rhos:
                 X = np.hstack(cols[sec])
                 cols[sec] = None
+                if X.shape[1] == 0:    # (an empty sector: one zero column, as before the zero columns were dropped)
+                    X = np.zeros((n, 1))
                 U, sv, _ = sp.linalg.svd(X, full_matrices=False, lapack_driver="gesdd")
                 eigvals, eigvecs = np.concatenate([sv ** 2, np.zeros(max(0, n - len(sv)))]), U
                 route = f"svd {n} x {X.shape[1]}"
@@ -758,6 +812,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         all_roots = list(range(n_roots))
         dens_kept = [None, None]    # (states key, densities) per fragment, see REUSE_DENS
         space_changes = []          # per sweep step, see space_conv_thresh
+        step_tols, force_full_tol = [], False    # Davidson tolerance per sweep step, see DAV_TOL_ADAPT
         for it in range(max_iter):
             for frag in range(2):
                 print(f"\n###### Davidson sweep {it}, fragment {frag} ######")
@@ -779,13 +834,29 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 t_dens = time.time() - t_step
                 E, root_vecs, n_states = solve(dens, roots=all_roots)
                 t_solve = time.time() - t_step - t_dens
+                _stage_mem("before H^eff", frag)
                 emb = embedded(frag, dens, last.H1)
+                _stage_mem("after H^eff", frag, emb)
                 x0s = [emb.states_to_csf(drop_empty_sectors(states[frag]), d if frag == 0 else d.T) for d in root_vecs]
                 t_emb = time.time() - t_step - t_dens - t_solve
+                if STAGE_MEM:
+                    t_diag = time.time(); emb.diagonal()
+                    _stage_mem(f"after the H^eff diagonal ({time.time() - t_diag:.1f} s)", frag, emb, trim=True)
                 t_d = time.time()
-                thetas, xs = davidson(emb, x0s, np.atleast_1d(E))
+                tol = davidson_tol
+                if DAV_TOL_ADAPT and not force_full_tol:
+                    if len(energies) < 2:
+                        tol = max(davidson_tol, DAV_TOL_LOOSE)
+                    else:
+                        dE = float(np.max(np.abs(np.atleast_1d(energies[-1]) - np.atleast_1d(energies[-2]))))
+                        if dE >= 10 * conv_thresh:
+                            tol = min(max(davidson_tol, DAV_TOL_LOOSE), max(davidson_tol, np.sqrt(DAV_TOL_FACTOR * dE)))
+                if DAV_TOL_ADAPT and not force_full_tol and DAV_TOL_STEP > 0 and step_tols:
+                    tol = max(tol, min(DAV_TOL_STEP * step_tols[-1], max(davidson_tol, DAV_TOL_LOOSE)))
+                step_tols.append(tol)
+                thetas, xs = davidson(emb, x0s, np.atleast_1d(E), tol=tol)
                 if dm_vectors == "left_right":
-                    x_lefts = davidson(emb, xs, thetas, transpose=True)[1]
+                    x_lefts = davidson(emb, xs, thetas, transpose=True, tol=tol)[1]
                     x_lefts = [x_lefts[k] for k in target_states]
                 else:
                     x_lefts = None
@@ -793,6 +864,8 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 t_d = time.time() - t_d
                 t_c = time.time()
                 space_changes.append(davidson_compress(frag, emb, [xs[k] for k in target_states], x_lefts))
+                if hasattr(emb, "release"):
+                    emb.release()
                 t_c = time.time() - t_c
                 print(f"TIMING [Davidson sweep {it}, fragment {frag}] total {time.time() - t_step:.1f} s: densities "
                       f"{t_dens:.1f}, solve {t_solve:.1f}, H^eff setup {t_emb:.1f}, Davidson {t_d:.1f}, compress {t_c:.1f}")
@@ -805,6 +878,11 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             print("History of the state space changes (relative weight outside the previous space):",
                   np.array2string(np.array(space_changes), precision=2))
             if len(energies) > 2 and np.all(np.abs(energies[-1] - energies[-3]) < conv_thresh):
+                if max(step_tols[-2:]) > davidson_tol:
+                    print(f"energy converged with the adaptive Davidson tolerance {max(step_tols[-2:]):.1e}: "
+                          f"one more sweep at davidson_tol = {davidson_tol:.1e}")
+                    force_full_tol = True
+                    continue
                 if space_conv_thresh is None or max(space_changes[-2:]) < space_conv_thresh:
                     print("Converged!!!")
                     break

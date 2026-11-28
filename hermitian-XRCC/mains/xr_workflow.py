@@ -66,7 +66,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
            hci_epsilon=None, selection_roots=3, field_strength=1e-3, selection_dir=None, streamed=False,
            memory_budget="auto", pool_order="given", use_davidson=False, dm_perturbation=1e-3, davidson_tol=1e-5,
            davidson_preconditioner=True, dm_vectors="right", overlap_check_order=4, selected_spaces_dir=None,
-           states_in=None, states_out=None, overlap_min_eigval=0.15, overlap_max_weight=1e-5, overlap_reoptimize=True,
+           selection_seed="auto", selection_seed_sectors=False, states_in=None, states_out=None, overlap_min_eigval=0.15, overlap_max_weight=1e-5, overlap_reoptimize=True,
            overlap_max_cycles=4, leakage_metric_order=None, leakage_pair_thresh=None, metric_pair_thresh=None,
            leakage_v_thresh={2: 1e-5}, leakage_pair_slots=2.5, pair_rotation=False, bridge_strong="auto", bridge_out=None, bridge_s_nmax=None,
            bridge_mode="factorized", bridge_pair_thresh=None, bridge_closure_thresh=1e-8,
@@ -327,6 +327,12 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                            previous selection in this directory (union_c<chg>_m<mult>.cfgs, see selection_dir) instead
                            of running the selections (hci_epsilon is then not used), e.g. to reuse them for the other
                            geometries of a scan
+    selection_seed:        (different fragments with hci_epsilon) "auto": if both fragments are the same molecule (the same
+                           elements in the same order, e.g. two crystal sites), the selection of the second one starts
+                           every sector from the union of the first (space_selection.select_spaces seed_spaces), which
+                           saves most of its selection iterations and gives a space at least as good; False: independent
+    selection_seed_sectors: True: a sector without a seed starts from the sectors of the same electron count selected
+                           before (select_spaces seed_sectors, off by default: hummr keeps seed CFGs, the space grows)
     states_in:             if given, file (written with states_out) with the fragment states to start from instead of the
                            n_init_states hummr roots, mapped onto the current CSF space via the CFGs (state_solver_csf.
                            load_states; sectors without states get the hummr roots), e.g. the optimized states of a
@@ -576,7 +582,13 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             stem = os.path.splitext(os.path.basename(frag_inputs[f]))[0]
             scratch = (selection_dir if not hetero else (None if selection_dir is None else f"{selection_dir}_{frag_names[f]}")) \
                 or f"selection_{stem}_{hci_epsilon:.0e}_{displacement}"
+            seed_spaces = None
+            if (hetero and f == 1 and selection_seed == "auto" and sel_cfgs[0] is not None
+                    and [a[0] for a in frag_atoms[0]] == [a[0] for a in frag_atoms[1]]):
+                seed_spaces = sel_cfgs[0]
+                print(f"selection of {frag_names[1]} seeded with the selected spaces of {frag_names[0]} (same molecule)")
             sel_cfgs[f] = select_spaces(frag_inputs[f], frag_sectors[f], n_roots, hci_epsilon, environments,
+                                        seed_spaces=seed_spaces, seed_sectors=selection_seed_sectors,
                                         field_strength=field_strength, scratch_dir=scratch, include_fields=True,
                                         field_axes=os.environ.get("XR_FIELD_AXES", "xyz"),
                                         field_signs=tuple(+1 if c == "+" else -1 for c in os.environ.get("XR_FIELD_SIGNS", "+-")))
@@ -734,8 +746,9 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
 
     def embedded(frag, dens, H1):
         from embedded import EmbeddedHamiltonian
+        budget = memory_budget if isinstance(memory_budget, (int, float)) else None
         return EmbeddedHamiltonian(frag, ints, dens, hummr_f[frag], monomer_charges,
-                                   H1[1 - frag], target_multiplicity=target_multiplicity)
+                                   H1[1 - frag], target_multiplicity=target_multiplicity, memory_budget=budget)
 
     def release_xr_caches(fragment, budget):
         """drops the cached intermediates of the XR builds (the large pre-contractions, hummr's density engines of

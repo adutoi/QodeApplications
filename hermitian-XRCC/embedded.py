@@ -38,6 +38,20 @@ from qode.util import struct, timer
 from qode.math.tensornet import raw
 from hummr_dens.streamed import StreamedDensities, StreamedDensityType, contract_labelled
 import diagram_lists as D
+# trial-vector chunks of the open contractions, see EmbeddedHamiltonian._open: XR_OPEN_CHUNK = "auto" (default,
+# per term from its bytes per trial vector and XR_OPEN_CHUNK_MB), n > 0 (fixed n vectors), 0 (all at once)
+_chunk_env = os.environ.get("XR_OPEN_CHUNK", "auto").strip().lower() or "auto"
+OPEN_CHUNK = -1 if _chunk_env == "auto" else int(_chunk_env)
+OPEN_CHUNK_BYTES = float(os.environ.get("XR_OPEN_CHUNK_MB", "4096")) * 2**20
+OPEN_CHUNK_CHECK = os.environ.get("XR_OPEN_CHUNK_CHECK", "") == "1"
+_CHUNK_CHECKED = set()
+_CHUNK_PER_VEC = {}    # see EmbeddedHamiltonian._open
+DIMER_TRIM = os.environ.get("XR_DIMER_TRIM", "1") != "0"      # see EmbeddedHamiltonian._g_trim
+DIMER_GROUP = os.environ.get("XR_DIMER_GROUP", "1") != "0"    # see EmbeddedHamiltonian._dimer_groups
+# hummr's shared op lists during the sigma calls of the Davidson (see EmbeddedHamiltonian._sigma_op_cache):
+# SIGMA_OP_FRACTION of the memory budget, or XR_SIGMA_OP_CACHE_MB (0: hummr's default, the density cache limit)
+SIGMA_OP_FRACTION = 0.25
+SIGMA_OP_DEFAULT_BYTES = 4e9    # (without a numeric budget)
 from diagrams import ST_diagrams, SU_diagrams, SV_diagrams
 from diagrams.build_diagram import frag_resolve
 from diagrams.coupl_fac import diagram_couplings
@@ -142,8 +156,10 @@ class EmbeddedHamiltonian:
     (from get_xr_H). Trial vectors: x[p, b] with p over a's CSFs of its sectors (local order, see local_sectors) and b
     over the other fragment's local states.
     """
-    def __init__(self, a, ints, dens, fragment, monomer_charges, H1_other, target_multiplicity=1, xr_level=0):
+    def __init__(self, a, ints, dens, fragment, monomer_charges, H1_other, target_multiplicity=1, xr_level=0,
+                 memory_budget=None):
         self.a, self.b = a, 1 - a
+        self.memory_budget = memory_budget
         self.target_multiplicity = target_multiplicity
         self.fragment, self.monomer_charges = fragment, monomer_charges
         self.H1_other = H1_other
@@ -300,6 +316,78 @@ class EmbeddedHamiltonian:
         self.dimer[key][start:start + value.shape[0], :] += value
 
     def _open(self, term, trial, T, diagonal, transpose=False):
+        """sigma of one native term (see _open_all), with the trial vectors in chunks: hummr's open contraction applies
+        the rest of the chain to all trial vectors at once (its sparse sides, e.g. block 1 of ccaa for every orbital
+        pair of every intermediate CSF block), a transient proportional to their number (pentacene (22,22) HCI
+        fragments: 170-430 MB per vector for the monomer ccaa terms; naphthalene (10,10): ~5 MB).
+        The chunk follows these bytes, not a count: XR_OPEN_CHUNK=auto (default) measures the bytes per vector of each
+        term once per process (its first chunk of 2 vectors, hummr's last_open_info) and uses chunks of
+        XR_OPEN_CHUNK_MB (default 4096) MB; n > 0: fixed chunks of n; 0: all at once.  (The speed no longer depends on the chunk: hummr's
+        diagonal mode is one GEMM per block since 2026-11-27, see HUMMR_OPEN_DIAG_GEMM; before, chunks of 8 were faster
+        because the old loop left the cache.)  All-zero trial vectors are left out (of the 56 columns
+        only the ~8 B states that couple to the target charge and spin are nonzero per A sector: the main saving of
+        the pentacene ccaa transient, 7 -> 1-3 GB).  diagonal: the output columns are
+        the trial vectors (concatenated); else T's last axis runs over them and the chunks' contributions add up.
+        XR_OPEN_CHUNK_CHECK=1: the first chunked call per term is compared with the unchunked one"""
+        # all-zero trial vectors (e.g. the sectors the guess does not occupy) contribute nothing: left out (and they
+        # would make the probe below see empty sparse sides)
+        nz = [i for i, v in enumerate(trial) if np.any(v)]
+        if len(nz) < len(trial):
+            T = np.asarray(T)
+            if not nz:
+                # sigma lives on the open side (native bra if open_bra, see _open_all); columns: the trial vectors
+                # (diagonal) or the g axis of T
+                _, chg_pair, channel, swapped = term
+                out_sec = (chg_pair[0], channel[0]) if swapped == transpose else (chg_pair[1], channel[1])
+                return np.zeros((self.n_csf[out_sec], len(trial) if diagonal else T.shape[-2]))
+            part = self._open(term, [trial[i] for i in nz], T if diagonal else T[..., nz], diagonal, transpose)
+            if not diagonal:
+                return part
+            out = np.zeros((part.shape[0], len(trial)))
+            out[:, nz] = part
+            return out
+        n = len(trial)
+        if OPEN_CHUNK == 0 or n <= 1 or (OPEN_CHUNK > 0 and n <= OPEN_CHUNK):
+            return self._open_all(term, trial, T, diagonal, transpose)
+        T = np.asarray(T)
+        # bytes per trial vector by (engine, term, transpose), kept across the H^eff of the sweeps (same spaces)
+        key = (id(self.fragment._engine), term, transpose)
+        out, k0 = None, 0
+        while k0 < n:
+            per_vec = _CHUNK_PER_VEC.get(key)
+            probe = OPEN_CHUNK < 0 and per_vec is None
+            if OPEN_CHUNK > 0:
+                size = OPEN_CHUNK
+            elif probe:
+                size = 2
+            else:
+                size = int(max(1, OPEN_CHUNK_BYTES // per_vec))
+            k1 = min(n, k0 + size)
+            if diagonal:
+                part = self._open_all(term, trial[k0:k1], T, True, transpose)
+                out = part if out is None else np.concatenate([out, part], axis=1)
+            else:
+                part = self._open_all(term, trial[k0:k1], T[..., k0:k1], False, transpose)
+                out = part if out is None else out + part
+            if probe:
+                info = getattr(self.fragment._engine, "last_open_info", None)
+                b = info()[0] if info is not None else None
+                # (the engine's bytes over the vectors of the probe chunk: includes its fixed part, so slightly
+                #  conservative; an older hummr without last_open_info: chunks of 8)
+                pv = OPEN_CHUNK_BYTES / 8 if b is None else b / (k1 - k0)
+                _CHUNK_PER_VEC[key] = pv = float(max(pv, 1.0))
+                if os.environ.get("XR_OPEN_CHUNK_VERBOSE", "") == "1":
+                    print(f"XR_OPEN_CHUNK auto {term[0]!r} {term[1]} {term[2][:2]}{' T' if transpose else ''}: "
+                          f"{pv / 2**20:.2f} MB per vector, chunks of {int(max(1, OPEN_CHUNK_BYTES // pv))}", flush=True)
+            k0 = k1
+        if OPEN_CHUNK_CHECK and term[0] not in _CHUNK_CHECKED:
+            _CHUNK_CHECKED.add(term[0])
+            ref = self._open_all(term, trial, T, diagonal, transpose)
+            print(f"XR_OPEN_CHUNK check {term[0]!r} ({n} vectors, per vector {_CHUNK_PER_VEC.get(key)}): max |diff| "
+                  f"{np.abs(out - ref).max():.2e} (max |sigma| {np.abs(ref).max():.2e})", flush=True)
+        return out
+
+    def _open_all(self, term, trial, T, diagonal, transpose=False):
         """sigma of one native term: open bra (native bra = A's bra CSFs) or open ket (swapped: native ket), for
         transpose the other side (trial vectors on A's bra CSFs, sigma on its ket CSFs)"""
         name, chg_pair, channel, swapped = term
@@ -310,6 +398,10 @@ class EmbeddedHamiltonian:
         sigma = self.fragment._engine.contract_density_open(n_c, n_a, channel[3], chg_pair[0], channel[0], chg_pair[1],
                                                             channel[1], list(trial), swapped == transpose, channel[2], path,
                                                             diagonal, np.ascontiguousarray(T))
+        if os.environ.get("XR_OPEN_CHUNK_VERBOSE", "") == "2" and hasattr(self.fragment._engine, "last_open_info"):
+            b = self.fragment._engine.last_open_info()
+            print(f"XR_OPEN_BYTES {name!r} {chg_pair} {channel[:2]}{' T' if transpose else ''} {len(trial)} vectors: "
+                  f"{b[0] / 2**20:.1f} MB", flush=True)
         return np.asarray(sigma) / self.probe._cg_factor(channel)
 
     def _csf_diagonal(self, term, sec, T):
@@ -348,6 +440,33 @@ class EmbeddedHamiltonian:
         self._diagonal = D
         return D
 
+    def _sigma_op_cache(self):
+        """raises hummr's shared op-list cache for the sigma calls (once, until release()): by default it follows the
+        density cache limit, the engines' share of the budget for the density builds (1.4 GB at a 20 GB budget), so the
+        ~70 op lists of the pentacene sigma (~5 GB) were rebuilt in every sigma (329 misses -> 67 at 8 GB, sigma
+        97 -> 92 s); the densities are built when the sigma calls start, their share is free"""
+        if getattr(self, "_op_cache_set", False):
+            return
+        self._op_cache_set = True
+        setter = getattr(self.fragment._engine, "set_op_cache_limit", None)
+        env = os.environ.get("XR_SIGMA_OP_CACHE_MB")
+        if setter is None or "HUMMR_OP_CACHE_BYTES" in os.environ:
+            return
+        if env is not None:
+            limit = float(env) * 2**20
+        else:
+            limit = SIGMA_OP_FRACTION * self.memory_budget if self.memory_budget else SIGMA_OP_DEFAULT_BYTES
+        if limit > 0:
+            setter(float(limit))
+
+    def release(self):
+        """the op-list cache back to hummr's default (after the Davidson and the compression of a sweep step)"""
+        if getattr(self, "_op_cache_set", False):
+            setter = getattr(self.fragment._engine, "set_op_cache_limit", None)
+            if setter is not None:
+                setter(-1.0)
+            self._op_cache_set = False
+
     def _drop_open_engines(self):
         """hummr's engines of the open contractions hold the trial vectors of one sigma, which do not recur: dropped
         after every sigma (they held most of the memory of the phenalenyl Davidson sweeps, see dropOpenEngines)"""
@@ -366,6 +485,74 @@ class EmbeddedHamiltonian:
         finally:
             self._drop_open_engines()
 
+    def _g_trim(self, key, T):
+        """the rows of a dimer term's T[..., g, b'] on the other fragment's bra states g that are not all zero (only
+        the b_bra sectors that couple, ~8-20 of dim_b = 56-118 pentacene states) and T restricted to them, cached per
+        key.  hummr's non-diagonal open contraction costs ~ the number of g columns (the product with T and every op's
+        M Y have one column per g), so the zero rows were most of the dimer-term time.  XR_DIMER_TRIM=0: all rows"""
+        cache = self.__dict__.setdefault("_g_trim_cache", {})
+        if key not in cache:
+            T = np.asarray(T)
+            if not DIMER_TRIM:
+                cache[key] = (slice(0, T.shape[-2]), T)
+            else:
+                nz = np.flatnonzero(np.any(T != 0, axis=tuple(range(T.ndim - 2)) + (T.ndim - 1,)))
+                if len(nz) and nz[-1] - nz[0] + 1 == len(nz):
+                    g = slice(int(nz[0]), int(nz[-1]) + 1)
+                else:
+                    g = nz
+                cache[key] = (g, np.ascontiguousarray(T[..., g, :]))
+        return cache[key]
+
+    def _dimer_groups(self):
+        """the dimer terms (without the overlap ones) grouped by (term, a_bra, a_ket): one open contraction per group
+        with the trial vectors of all its b_ket sectors at once (x[rows(a_ket)] on their columns) and T's g rows the
+        union of the groups' (see _g_trim), T zero where a b_ket's term has no g row (exact: the b_ket sectors act on
+        disjoint trial columns).  The same A ket vectors then enter one engine instead of one per b_ket.
+        XR_DIMER_GROUP=0: one contraction per term"""
+        if hasattr(self, "_groups"):
+            return self._groups
+        by = {}
+        for key, T in self.dimer.items():
+            term, a_bra, a_ket, b_ket = key
+            if term[0] == "":
+                continue
+            by.setdefault((term, a_bra, a_ket) if DIMER_GROUP else key, []).append((b_ket, key, T))
+        groups = []
+        for gkey, members in by.items():
+            members.sort(key=lambda m: self.cols[m[0]].start)
+            g_sets = [self._g_trim(key, T)[0] for _, key, T in members]
+            g_all = np.unique(np.concatenate([np.arange(self.dim_b)[g] for g in g_sets]))
+            if len(g_all) and g_all[-1] - g_all[0] + 1 == len(g_all):
+                g_all = slice(int(g_all[0]), int(g_all[-1]) + 1)
+            n_g = len(np.arange(self.dim_b)[g_all])
+            cols = [self.cols[b_ket] for b_ket, _, _ in members]
+            n_cols = sum(c.stop - c.start for c in cols)
+            if len(members) == 1:
+                g, Tg = self._g_trim(members[0][1], members[0][2])
+                groups.append((gkey, members[0][1][1], members[0][1][2], g, cols, Tg))
+                continue
+            T0 = np.asarray(members[0][2])
+            Tm = np.zeros(T0.shape[:-2] + (n_g, n_cols))
+            pos_of = {int(v): i for i, v in enumerate(np.arange(self.dim_b)[g_all])}
+            c0 = 0
+            for (b_ket, key, T), c in zip(members, cols):
+                g, Tg = self._g_trim(key, T)
+                rows_m = [pos_of[int(v)] for v in np.arange(self.dim_b)[g]]
+                Tm[..., rows_m, c0:c0 + (c.stop - c.start)] = Tg
+                c0 += c.stop - c.start
+            groups.append((gkey, members[0][1][1], members[0][1][2], g_all, cols, Tm))
+        self._groups = groups
+        return groups
+
+    @staticmethod
+    def _add_cols(y_rows, g, part):
+        """y_rows[:, g] += part (g a slice or an index array)"""
+        if isinstance(g, slice):
+            y_rows[:, g] += part
+        else:
+            y_rows[:, g] = y_rows[:, g] + part
+
     def _add_dimer_term(self, y, x, term, a_bra, a_ket, b_ket, T, transpose):
         """y += (one dimer term of H^eff) x, or its transpose"""
         cols = self.cols[b_ket]
@@ -373,8 +560,9 @@ class EmbeddedHamiltonian:
             if term[0] == "":
                 y[self.rows[a_bra]] += x[self.rows[a_ket]][:, cols] @ T.T
                 return
+            g, Tg = self._g_trim((term, a_bra, a_ket, b_ket), T)
             trial = [x[self.rows[a_ket], j] for j in range(cols.start, cols.stop)]
-            y[self.rows[a_bra]] += self._open(term, trial, T, False)
+            self._add_cols(y[self.rows[a_bra]], g, self._open(term, trial, Tg, False))
             return
         # (H^eff)^T: from A's bra CSFs and all of the other fragment's states to A's ket CSFs and the states of b_ket
         if term[0] == "":
@@ -385,6 +573,14 @@ class EmbeddedHamiltonian:
 
     def sigma(self, x):
         """H^eff x for x[p, b] (A's CSFs x the other fragment's local states)"""
+        prof = _SigmaProfile.get()
+        scan = os.environ.get("XR_OPEN_CHUNK_SCAN", "")
+        if prof and scan:    # (profiling: sigma call i with the i-th XR_OPEN_CHUNK setting of the comma list)
+            global OPEN_CHUNK
+            setting = scan.split(",")[min(prof.calls, len(scan.split(",")) - 1)].strip().lower()
+            OPEN_CHUNK = -1 if setting == "auto" else int(setting)
+            print(f"SIGMAPROF sigma {prof.calls + 1}: XR_OPEN_CHUNK={setting}", flush=True)
+        self._sigma_op_cache()
         sigma = x @ np.asarray(self.H1_other).T
         for (term, sec), T in self.monomer.items():
             rows = self.rows[sec]
@@ -392,14 +588,32 @@ class EmbeddedHamiltonian:
             if term[0] == "":
                 sigma[rows] += float(T) * x[rows]
                 continue
+            t0 = prof.start() if prof else None
             sigma[rows] += self._open(term, trial, T, True)
+            if prof: prof.stop(t0, ("monomer", term[0], sec, sec))
         for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
+            if term[0] != "":
+                continue
+            t0 = prof.start() if prof else None
             self._add_dimer_term(sigma, x, term, a_bra, a_ket, b_ket, T, False)
+            if prof: prof.stop(t0, ("dimer", term[0], a_bra, a_ket))
+        for gkey, a_bra, a_ket, g, cols, Tg in self._dimer_groups():
+            t0 = prof.start() if prof else None
+            rows = self.rows[a_ket]
+            trial = [x[rows, j] for c in cols for j in range(c.start, c.stop)]
+            self._add_cols(sigma[self.rows[a_bra]], g, self._open(gkey[0], trial, Tg, False))
+            if prof: prof.stop(t0, ("dimer", gkey[0][0], a_bra, a_ket))
+        if prof: prof.report(self)
+        if prof and os.environ.get("XR_SIGMA_CHECKSUM", "") == "1":
+            print(f"SIGMAPROF checksum sigma {prof.calls}: sum {sigma.sum():.15e} norm {np.linalg.norm(sigma):.15e}",
+                  flush=True)
         self._drop_open_engines()
+        if prof: prof.after_drop(self)
         return sigma
 
     def sigma_T(self, x):
         """(H^eff)^T x for x[p, b], e.g. for the left eigenvectors (H^eff is not symmetric at XR[0])"""
+        self._sigma_op_cache()
         sigma = x @ np.asarray(self.H1_other)
         for (term, sec), T in self.monomer.items():
             rows = self.rows[sec]
@@ -422,3 +636,79 @@ class EmbeddedHamiltonian:
             C = np.array(states_a[chg][mult], dtype=float).T    # (CSF, state)
             x[self.rows[(chg, mult)]] += C @ d[sl]
         return x
+
+
+class _SigmaProfile:
+    """XR_SIGMA_PROFILE=N: for the first N sigma calls of H^eff, the time and the RSS growth (resident set, /proc) per
+    term (kind, operator string of A, A's bra and ket sectors), hummr's memory_info of the fragment engine before and
+    after drop_open_engines, and the RSS and the peak (VmHWM); XR_SIGMA_STOP=1 ends the run (SystemExit) after the
+    N-th sigma (memory/runtime diagnostics without the full Davidson)"""
+    _inst = None
+
+    def __init__(self, n):
+        self.n, self.calls, self.rows = n, 0, {}
+
+    @classmethod
+    def get(cls):
+        n = int(os.environ.get("XR_SIGMA_PROFILE", "0") or 0)
+        if n <= 0:
+            return None
+        if cls._inst is None:
+            cls._inst = cls(n)
+        return cls._inst if cls._inst.calls < n else None
+
+    @staticmethod
+    def _status():
+        out = {}
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith(("VmRSS", "VmHWM")):
+                    k, v = line.split(":")
+                    out[k] = int(v.split()[0]) * 1024
+        return out
+
+    def start(self):
+        import time
+        return (time.time(), self._status()["VmRSS"])
+
+    def stop(self, t0, key):
+        import time
+        st = self._status()
+        r = self.rows.setdefault(key, [0, 0.0, 0, 0])
+        r[0] += 1; r[1] += time.time() - t0[0]; r[2] = max(r[2], st["VmRSS"] - t0[1]); r[3] = max(r[3], st["VmHWM"])
+        if st["VmRSS"] - t0[1] > 1e9:    # (printed at once: a run killed by its memory cap still shows the culprit)
+            print(f"SIGMAPROF   + {(st['VmRSS'] - t0[1]) / 1e9:.2f} GB in {time.time() - t0[0]:.1f} s: {key}, RSS "
+                  f"{st['VmRSS'] / 1e9:.2f} GB", flush=True)
+
+    def _engine_info(self, emb):
+        eng = emb.fragment._engine
+        if not hasattr(eng, "memory_info"):
+            return "no memory_info"
+        return ", ".join(f"{k} {v / 1e9:.2f} GB" if k not in ("engines", "intermediate_spaces", "intermediate_cfgs",
+                                                               "sparse_blocks", "sparse_sides") else f"{k} {int(v)}"
+                         for k, v in eng.memory_info().items())
+
+    def report(self, emb):
+        GB = 1e9
+        self.calls += 1
+        st = self._status()
+        tot = sum(r[1] for r in self.rows.values())
+        print(f"SIGMAPROF sigma {self.calls}: {tot:.1f} s in {len(self.rows)} terms, RSS {st['VmRSS'] / GB:.2f} GB, "
+              f"peak {st['VmHWM'] / GB:.2f} GB, dim_a {emb.dim_a}, dim_b {emb.dim_b}")
+        by_kind = {}
+        for (kind, name, a, b), r in self.rows.items():
+            k = by_kind.setdefault((kind, name), [0, 0.0, 0])
+            k[0] += r[0]; k[1] += r[1]; k[2] = max(k[2], r[2])
+        for (kind, name), k in sorted(by_kind.items(), key=lambda t: -t[1][1]):
+            print(f"SIGMAPROF   {kind:7s} {name:6s} {k[0]:5d} calls {k[1]:8.1f} s, max RSS growth in one call "
+                  f"{k[2] / GB:6.2f} GB")
+        for key, r in sorted(self.rows.items(), key=lambda t: -t[1][2])[:8]:
+            print(f"SIGMAPROF   largest RSS growth {r[2] / GB:6.2f} GB ({r[1]:.1f} s): {key}")
+        print(f"SIGMAPROF   hummr before drop: {self._engine_info(emb)}", flush=True)
+        self.rows = {}
+
+    def after_drop(self, emb):
+        st = self._status()
+        print(f"SIGMAPROF   hummr after drop: {self._engine_info(emb)}; RSS {st['VmRSS'] / 1e9:.2f} GB", flush=True)
+        if self.calls >= self.n and os.environ.get("XR_SIGMA_STOP", "") == "1":
+            raise SystemExit(f"XR_SIGMA_STOP after {self.calls} sigma calls")

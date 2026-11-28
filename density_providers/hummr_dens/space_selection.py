@@ -157,7 +157,7 @@ def selection_runs(sector, environments, field_strength, include_fields=True, fi
 
 def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_strength=1e-3, scratch_dir="selection",
                   hummr_exe=None, hci_options=None, include_fields=True, field_axes="xyz", field_signs=(+1, -1),
-                  seed_runs=True):
+                  seed_runs=True, seed_spaces=None, seed_sectors=False):
     """
     Union of the independent HCI selections (see module docstring) for every sector of one (unique) fragment.
     input_file:     hummr input of the fragment (orbital guess, basis, frozen core/active space as for XR)
@@ -176,6 +176,16 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                     instead of the HF/guess configurations, which saves most of its selection iterations; the
                     union is the same up to CFGs near the threshold (a seeded run keeps exploring from the larger
                     space), False: independent runs
+    seed_spaces:    {charge: {mult: set of CFGs}} or None: the first (bare) run of a sector starts from these CFGs,
+                    e.g. the selected spaces of the same molecule at a slightly different geometry (another crystal
+                    site: pentacene 0/2 of the herringbone cluster, 94% common CFGs; the seeded bare run converges in
+                    ~4 iterations and lowers the energies below the unseeded selection).  hummr keeps every seed CFG
+                    (no deselection), so the union contains the seed.
+    seed_sectors:   True: without a seed_spaces entry, the bare run of a sector starts from the unions of the sectors
+                    selected before with the same number of electrons (other multiplicity), restricted to the CFGs
+                    with at least mult - 1 open shells.  Off by default: as hummr keeps the seed CFGs, this inflates
+                    the space with CFGs of the other multiplicity (pentacene (22,22) eps 1e-3: only 58% of the
+                    compatible singlet CFGs are in the triplet selection, the triplet space would grow by 41%)
     Returns {charge: {mult: set of CFGs}} and writes the unions to <scratch_dir>/union_c<charge>_m<mult>.cfgs
     (to be read with HCICFGsFname).
     """
@@ -184,6 +194,7 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
     hummr_exe = hummr_exe or default_hummr_exe()
     base_blocks = read_blocks(input_file)
     selected = {}
+    done = {}           # (charge, mult): union, the sectors selected so far (seed_sectors)
     block = {name.lower(): lines for name, lines in base_blocks}
     n_orb, n_el0 = int(_get_keyword(block["casscf"], "NOrb")[0]), int(_get_keyword(block["casscf"], "NEl")[0])
     charge0 = int((_get_keyword(block["general"], "Charge") or ["0"])[0])
@@ -200,6 +211,13 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                 selected.setdefault(charge, {})[mult] = union
                 continue
             union = set()
+            seed = None
+            if seed_spaces is not None and seed_spaces.get(charge, {}).get(mult):
+                seed = set(seed_spaces[charge][mult])
+            elif seed_sectors:
+                seed = {cfg for (chg, mlt), cfgs in done.items() if n_el0 - (chg - charge0) == n_el
+                        for cfg in cfgs if sum(c not in "02" for c in cfg) >= mult - 1}
+            first = True
             for name, charges, field in selection_runs((charge, mult), environments, field_strength, include_fields,
                                                        field_axes, field_signs):
                 point_charge_file = None
@@ -208,9 +226,11 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                     (scratch_dir / point_charge_file).write_text(
                         "".join(f"{q:.10f} {x:.10f} {y:.10f} {z:.10f}\n" for q, (x, y, z) in charges))
                 cfgs_in = None
-                if seed_runs and union:
+                start = seed if (first and seed) else (union if seed_runs else None)
+                first = False
+                if start:
                     cfgs_in = f"{name}.seed.cfgs"
-                    (scratch_dir / cfgs_in).write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
+                    (scratch_dir / cfgs_in).write_text("".join(f"{cfg}\n" for cfg in sorted(start)))
                 blocks = selection_input(base_blocks, charge, mult, n_roots[charge][mult], epsilon, f"{name}.cfgs",
                                          point_charge_file=point_charge_file, field=field, hci_options=hci_options,
                                          cfgs_in=cfgs_in)
@@ -219,6 +239,7 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                 union |= cfgs
             (scratch_dir / f"union_c{charge}_m{mult}.cfgs").write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
             selected.setdefault(charge, {})[mult] = union
+            done[charge, mult] = union
     return selected
 
 def read_spaces(directory, sectors):
