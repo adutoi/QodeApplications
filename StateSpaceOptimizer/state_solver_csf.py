@@ -54,6 +54,20 @@ import scipy as sp
 COMPRESS_SVD_MAX_RATIO = 0.5
 # XR_COMPRESS=dense: the former route (the complete eigendecomposition of the dense rho of every sector)
 COMPRESS_DENSE = os.environ.get("XR_COMPRESS", "") == "dense"
+# the SVD route keeps the columns of X in memory; once those of a sector exceed COMPRESS_RECOMPRESS_BYTES
+# (XR_COMPRESS_RECOMPRESS_MB), they are replaced by U s of their thin SVD without the singular values with
+# s^2 < COMPRESS_RECOMPRESS_REL x s_max^2 (X X^T unchanged up to that, i.e. exact in double precision).  Without it the
+# columns of all dimer terms of the pentacene dimer m3 (fragment 1, ~5e5 rows per sector) grew past 25 GB and the run
+# ran out of memory (2026-11-28)
+COMPRESS_RECOMPRESS_BYTES = float(os.environ.get("XR_COMPRESS_RECOMPRESS_MB", "2000")) * 1e6
+COMPRESS_RECOMPRESS_REL = 1e-15
+# ... and without the components with s^2 < COMPRESS_TRUNC x dens_filter_thresh (XR_COMPRESS_TRUNC; 0: only the
+# relative cut above): the kept states have rho eigenvalues > dens_filter_thresh, which such components change by at
+# most COMPRESS_TRUNC x dens_filter_thresh (and the states by about that over the gap).  Recompressed also whenever the
+# columns added since the last recompression exceed max(COMPRESS_MIN_NEW, the kept rank): the SVD costs ~ n m^2, so
+# chunks of about the rank are the cheapest
+COMPRESS_TRUNC = float(os.environ.get("XR_COMPRESS_TRUNC", "1e-4"))
+COMPRESS_MIN_NEW = 64
 # Davidson sweeps: adaptive residual tolerance per sweep step (XR_DAV_TOL_ADAPT=0: davidson_tol throughout): the
 # early steps change the state spaces far more than a tight residual changes the result, so the tolerance is
 # min(DAV_TOL_LOOSE, sqrt(DAV_TOL_FACTOR x |dE|)) with |dE| the largest change of the target energies in the previous
@@ -65,6 +79,29 @@ DAV_TOL_FACTOR = 1e-2
 # XR_DAV_TOL_STEP=f (0 < f < 1): the tolerance falls by at most the factor f per step (a jump from DAV_TOL_LOOSE to
 # davidson_tol costs one long Davidson, e.g. 55 iterations in naphthalene); 0: no limit
 DAV_TOL_STEP = float(os.environ.get("XR_DAV_TOL_STEP", "0"))
+# the tolerance never loosens again: at most the tightest one used so far (XR_DAV_TOL_MONOTONIC=0: the former rule).
+# Without it the pentacene dimer m1 (2026-11-28) went loose -> full -> loose -> full: a slowly drifting root changed
+# the energies of consecutive steps by > 10 conv_thresh after three steps at davidson_tol (~1.7 h each instead of
+# ~0.5 h), the loose steps then undid part of the convergence of the full ones
+DAV_TOL_MONOTONIC = os.environ.get("XR_DAV_TOL_MONOTONIC", "1") != "0"
+
+
+def adaptive_davidson_tol(energies, step_tols, davidson_tol, conv_thresh, force_full=False):
+    """the Davidson residual tolerance of the next sweep step (see DAV_TOL_ADAPT), from the target energies of the
+    previous steps and the tolerances used in them"""
+    if not DAV_TOL_ADAPT or force_full:
+        return davidson_tol
+    loose = max(davidson_tol, DAV_TOL_LOOSE)
+    if len(energies) < 2:
+        tol = loose
+    else:
+        dE = float(np.max(np.abs(np.atleast_1d(energies[-1]) - np.atleast_1d(energies[-2]))))
+        tol = min(loose, max(davidson_tol, np.sqrt(DAV_TOL_FACTOR * dE))) if dE >= 10 * conv_thresh else davidson_tol
+    if DAV_TOL_STEP > 0 and step_tols:
+        tol = max(tol, min(DAV_TOL_STEP * step_tols[-1], loose))
+    if DAV_TOL_MONOTONIC and step_tols:
+        tol = min(tol, min(step_tols))
+    return tol
 # Davidson sweeps: the densities of the fragment that was not changed by the previous step are reused (before: both
 # fragments rebuilt at every step, ~40-130 s per fragment for anthracene); XR_REUSE_DENS=0 switches it off
 REUSE_DENS = os.environ.get("XR_REUSE_DENS", "1") == "1"
@@ -721,6 +758,21 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         cols = {sec: [nonzero_cols(np.sqrt(w) * v[rows]) for v, _, w in vecs] for sec, rows in emb.rows.items()}
         n_cols = {sec: sum(c.shape[1] for c in cs) for sec, cs in cols.items()}
         rhos = {}
+        n_recompress = [0]
+        rank = {sec: 0 for sec in emb.rows}
+        prof = {"terms": 0.0, "add": 0.0, "svd": 0.0, "blocks": 0}
+        def recompress(sec):
+            t0 = time.time()
+            X = np.hstack(cols[sec])
+            cols[sec] = None
+            U, sv, _ = sp.linalg.svd(X, full_matrices=False, lapack_driver="gesdd")
+            del X
+            cut = max(COMPRESS_RECOMPRESS_REL * sv[0] ** 2, COMPRESS_TRUNC * dens_filter_thresh) if len(sv) else 0.0
+            k = max(1, int(np.sum(sv ** 2 > cut))) if len(sv) and sv[0] > 0 else 1
+            cols[sec] = [U[:, :k] * sv[:k]]
+            n_cols[sec] = rank[sec] = k
+            n_recompress[0] += 1
+            prof["svd"] += time.time() - t0
         def add(sec, block):
             # only the nonzero columns: a dimer term's y[rows] is nonzero only on the other fragment's states of the
             # b_bra sectors that couple (~8-20 of its dim_b = 56-118 pentacene states); with all columns the X of the
@@ -735,6 +787,9 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             if sec not in rhos and not COMPRESS_DENSE and n_cols[sec] + block.shape[1] <= COMPRESS_SVD_MAX_RATIO * n:
                 cols[sec].append(block)
                 n_cols[sec] += block.shape[1]
+                if (n_cols[sec] * n * 8 > COMPRESS_RECOMPRESS_BYTES
+                        or n_cols[sec] - rank[sec] > max(COMPRESS_MIN_NEW, rank[sec])):
+                    recompress(sec)
                 return
             if sec not in rhos:
                 X = np.hstack(cols[sec])
@@ -743,12 +798,19 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             rhos[sec] += block @ block.T
         if dm_perturbation > 0:
             # the dimer-term contributions one at a time (all of them at once: one dim_a x dim_b array per term)
+            # (only each term's nonzero block, see dimer_term_blocks; dimer_terms: one full dim_a x dim_b array per term)
             for v, tr, w in vecs:
-                for y in emb.dimer_terms(v, transpose=tr):
-                    for sec, rows in emb.rows.items():
-                        block = y[rows]
-                        if np.any(block):
-                            add(sec, np.sqrt(dm_perturbation * w) * block)
+                blocks = emb.dimer_term_blocks(v, transpose=tr) if hasattr(emb, "dimer_term_blocks") else \
+                    ((sec, y[rows]) for y in emb.dimer_terms(v, transpose=tr) for sec, rows in emb.rows.items())
+                t0 = time.time()
+                for sec, block in blocks:
+                    t1 = time.time()
+                    prof["terms"] += t1 - t0
+                    if block.size and np.any(block):
+                        add(sec, np.sqrt(dm_perturbation * w) * block)
+                        prof["blocks"] += 1
+                    t0 = time.time()
+                    prof["add"] += t0 - t1
         for (chg, mult), rows in emb.rows.items():
             sec = (chg, mult)
             n = rows.stop - rows.start
@@ -762,7 +824,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     X = np.zeros((n, 1))
                 U, sv, _ = sp.linalg.svd(X, full_matrices=False, lapack_driver="gesdd")
                 eigvals, eigvecs = np.concatenate([sv ** 2, np.zeros(max(0, n - len(sv)))]), U
-                route = f"svd {n} x {X.shape[1]}"
+                route = f"svd {n} x {X.shape[1]}" + (f", {n_recompress[0]} recompressions so far" if n_recompress[0] else "")
             elif COMPRESS_DENSE:
                 eigvals, eigvecs = sp.linalg.eigh(rhos.pop(sec))
                 route = f"eigh {n} (complete)"
@@ -797,6 +859,8 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             print(f"frag {frag}, chg {chg}, mult {mult}: {n_keep} states kept, dens eigvals "
                   f"{np.array2string(eigvals[:n_keep], precision=2)}, largest discarded "
                   f"{eigvals[n_keep] if n_keep < len(eigvals) else 0.:.2e} ({route})")
+        print(f"COMPRESSPROF fragment {frag}: dimer terms {prof['terms']:.1f} s, adding {prof['add'] - prof['svd']:.1f} s, "
+              f"recompression SVDs {prof['svd']:.1f} s ({n_recompress[0]}), {prof['blocks']} blocks", flush=True)
         rel = change["missing"] / change["total"] if change["total"] > 0 else 0.0
         grown = {sec: c for sec, c in change["counts"].items() if c[0] != c[1]}
         print(f"state space change of fragment {frag}: weight outside the previous space {rel:.2e} (relative), "
@@ -843,16 +907,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     t_diag = time.time(); emb.diagonal()
                     _stage_mem(f"after the H^eff diagonal ({time.time() - t_diag:.1f} s)", frag, emb, trim=True)
                 t_d = time.time()
-                tol = davidson_tol
-                if DAV_TOL_ADAPT and not force_full_tol:
-                    if len(energies) < 2:
-                        tol = max(davidson_tol, DAV_TOL_LOOSE)
-                    else:
-                        dE = float(np.max(np.abs(np.atleast_1d(energies[-1]) - np.atleast_1d(energies[-2]))))
-                        if dE >= 10 * conv_thresh:
-                            tol = min(max(davidson_tol, DAV_TOL_LOOSE), max(davidson_tol, np.sqrt(DAV_TOL_FACTOR * dE)))
-                if DAV_TOL_ADAPT and not force_full_tol and DAV_TOL_STEP > 0 and step_tols:
-                    tol = max(tol, min(DAV_TOL_STEP * step_tols[-1], max(davidson_tol, DAV_TOL_LOOSE)))
+                tol = adaptive_davidson_tol(energies, step_tols, davidson_tol, conv_thresh, force_full_tol)
                 step_tols.append(tol)
                 thetas, xs = davidson(emb, x0s, np.atleast_1d(E), tol=tol)
                 if dm_vectors == "left_right":

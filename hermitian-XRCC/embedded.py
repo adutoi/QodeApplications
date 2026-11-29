@@ -485,6 +485,35 @@ class EmbeddedHamiltonian:
         finally:
             self._drop_open_engines()
 
+    def dimer_term_blocks(self, x, transpose=False):
+        """the contributions of the individual dimer terms to H^eff x (transpose: (H^eff)^T x), for the density-matrix
+        perturbation, as (sector, block): block the term's nonzero part of y[rows[sector]], only the columns of the
+        other fragment's states it can reach (dimer_terms without its full dim_a x dim_b zero array per term; the
+        column order is not the one of y, which X X^T of davidson_compress does not need)"""
+        try:
+            for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
+                cols = self.cols[b_ket]
+                if not transpose:
+                    if term[0] == "":
+                        T = np.asarray(T)
+                        g = np.flatnonzero(np.any(T != 0, axis=1))
+                        yield a_bra, x[self.rows[a_ket]][:, cols] @ T[g].T
+                        continue
+                    g, Tg = self._g_trim((term, a_bra, a_ket, b_ket), T)
+                    trial = [x[self.rows[a_ket], j] for j in range(cols.start, cols.stop)]
+                    yield a_bra, self._open(term, trial, Tg, False)
+                    continue
+                if term[0] == "":
+                    yield a_ket, x[self.rows[a_bra]] @ T
+                    continue
+                # only the trial vectors on the g rows of T (the others meet zeros of T)
+                g, Tg = self._g_trim((term, a_bra, a_ket, b_ket), T)
+                xa = x[self.rows[a_bra]]
+                trial = [xa[:, j] for j in (range(g.start, g.stop) if isinstance(g, slice) else g)]
+                yield a_ket, self._open(term, trial, np.swapaxes(Tg, -1, -2), False, transpose=True)
+        finally:
+            self._drop_open_engines()
+
     def _g_trim(self, key, T):
         """the rows of a dimer term's T[..., g, b'] on the other fragment's bra states g that are not all zero (only
         the b_bra sectors that couple, ~8-20 of dim_b = 56-118 pentacene states) and T restricted to them, cached per
