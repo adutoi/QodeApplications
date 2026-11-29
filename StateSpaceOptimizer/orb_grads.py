@@ -19,6 +19,7 @@
 p, q, r, s, i0, i1, j0, j1 = "p", "q", "r", "s", "i", "j", "k", "l"
 
 import numpy as np
+import opt_einsum as oe
 from qode.math.tensornet import evaluate
 from qode.math import precise_numpy_inverse
 import time
@@ -1025,8 +1026,8 @@ class grads_and_hessian(object):
         v_diagram2(grad_term, v_dens, ints_bior, self.ov_slice, self.mat_ov_slice, self.mat_slice, off_diag_blocks=off_diag)  # update mat in place
         # not sure, if this term is allowed to be (2,3,0,1) transposed or not...
         for frag in range(2):
-            hess_diag[self.mat_slice[frag],self.mat_slice[frag],self.mat_slice[frag],self.mat_slice[frag]] -= 0.5 * np.einsum("kj,il->ijkl", np.identity(self.n_occ[frag] + self.n_virt[frag]), grad_term[self.mat_slice[frag],self.mat_slice[frag]])
-        #hess_diag -= 0.5 * np.einsum("kj,il->ijkl", np.identity(self.ten_shape[0]), grad_term)  # minus to correct sign compared to gradient and 0.5 because of later transpose(2,3,0,1)
+            hess_diag[self.mat_slice[frag],self.mat_slice[frag],self.mat_slice[frag],self.mat_slice[frag]] -= 0.5 * oe.contract("kj,il->ijkl", np.identity(self.n_occ[frag] + self.n_virt[frag]), grad_term[self.mat_slice[frag],self.mat_slice[frag]])
+        #hess_diag -= 0.5 * oe.contract("kj,il->ijkl", np.identity(self.ten_shape[0]), grad_term)  # minus to correct sign compared to gradient and 0.5 because of later transpose(2,3,0,1)
         print("done")
         # since far bigger tensors than those the size of an ERI need to be taken into account for the calculation
         # of the gradients already (2p densities) there is not really a need to only give the diagonal, but rather
@@ -1047,6 +1048,6 @@ class grads_and_hessian(object):
         print("computing s term")
         s_diagram(grad, h_dens, ints_symm, self.ov_slice, self.mat_ov_slice, self.mat_slice)  # update mat in place
         print("done")
-        return 1 * (grad - grad.T), 0.5 * np.einsum("ii->", grad)
+        return 1 * (grad - grad.T), 0.5 * oe.contract("ii->", grad)[()]
 
 

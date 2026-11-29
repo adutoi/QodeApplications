@@ -99,28 +99,120 @@ def kernel_stats_report(header=""):
 KERNEL_MEMO_BYTES = float(os.environ.get("XR_KERNEL_MEMO_GB", "0")) * 1e9
 _kernel_memo = OrderedDict()     # (id(provider), key) -> result
 _kernel_memo_bytes = [0]
-KERNEL_MEMO_STATS = {"hits": 0, "stored": 0, "dropped": 0, "too large": 0, "saved s": 0.0}
+KERNEL_MEMO_STATS = {"hits": 0, "stored": 0, "dropped": 0, "too large": 0, "saved s": 0.0,
+                     "spilled": 0, "spill write s": 0.0, "spill hits": 0, "spill read s": 0.0}
+# The memo spill: entries the memo drops are written to the density spill directory (SPILL_DIR, within SPILL_LIMIT
+# together with the density spill) and read back on their next request instead of being recomputed by hummr.  The
+# bridge requests the kernels of every weak spin S_w in the same order, a cycle longer than the memo, so the LRU memo
+# alone serves almost none of them (4_b borylene b-cut K1 triplet, S_w 0: 663 kernels of 65 s on average, 42.9 GB of
+# results, 508 dropped from the 10 GB memo).  Only the process that imported the module writes (forked workers
+# would leave their files); the files go with their provider, with clear_kernel_memo and at exit.
+_kernel_memo_spilled = {}        # (id(provider), key) -> (file, bytes, dt)
+_MEMO_PID = os.getpid()
 atexit.register(lambda: (KERNEL_MEMO_STATS["hits"] or KERNEL_MEMO_STATS["stored"]) and
                 print(f"KERNEL MEMO at exit: {kernel_memo_summary()}"))
+atexit.register(lambda: os.getpid() == _MEMO_PID and _remove_memo_spill(list(_kernel_memo_spilled)))
 
 # The density spill: explicit densities (_native) dropped from the LRU cache of a provider are written to disk
-# (SPILL_DIR, one file per sector pair with all its channels, at most SPILL_BYTES in all) and read back instead of
+# (SPILL_DIR, one file per sector pair with all its channels, at most SPILL_LIMIT in all) and read back instead of
 # being rebuilt by hummr.  The repeats it serves: the bridge's weak terms (once per weak spin S_w and per term class)
 # need the same densities again after the cache has dropped them (7_triplet b-cut K1, weak states up to 96 per
 # sector: 844 builds of 3.3 s on average).  The files are removed with their provider (and at exit).  Off with
 # SPILL_DIR None; the workflows set it (xr_workflow.run_xr density_spill_dir), XR_DENSITY_SPILL_DIR for any run.
+# The size limit (the density spill and the kernel memo spill together): SPILL_LIMIT, a number of GB (default
+# SPILL_DEFAULT_GB) or "auto"; resolved when the spill is first written (_spill_limit): a number at most
+# SPILL_FREE_FRACTION of the free space of the directory then (with a warning if the number was larger), "auto" that
+# fraction itself.  Every write also keeps SPILL_RESERVE_FRACTION of that free space free (other processes may fill
+# the disk meanwhile); a file that does not fit is not written (rebuilt / recomputed instead).  Files of processes that
+# no longer exist (an OOM kill or a signal skips the cleanup at exit) are removed when the spill is first used.
+# XR_DENSITY_SPILL_GB sets the limit for any run (a number or "auto").
 SPILL_DIR = os.environ.get("XR_DENSITY_SPILL_DIR") or None
-SPILL_BYTES = float(os.environ.get("XR_DENSITY_SPILL_GB", "200")) * 1e9
+SPILL_DEFAULT_GB = 100.0
+SPILL_FREE_FRACTION = 0.9
+SPILL_RESERVE_FRACTION = 0.05
+SPILL_LIMIT = os.environ.get("XR_DENSITY_SPILL_GB") or SPILL_DEFAULT_GB
 _spill_bytes = [0]
+_spill_resolved = {}     # directory -> (limit bytes, reserve bytes)
 NATIVE_STATS = {"builds": 0, "build s": 0.0, "rebuilds": 0, "rebuild s": 0.0, "spilled": 0, "spill write s": 0.0,
                 "reads": 0, "read s": 0.0, "spill full": 0}
 
 def set_density_spill(directory, max_gb=None):
-    """the directory of the density spill (None: off), optionally its limit in GB"""
-    global SPILL_DIR, SPILL_BYTES
+    """the directory of the density spill (None: off), optionally its limit: GB or "auto" (see SPILL_LIMIT)"""
+    global SPILL_DIR, SPILL_LIMIT
     SPILL_DIR = None if directory is None else os.path.abspath(directory)
     if max_gb is not None:
-        SPILL_BYTES = float(max_gb) * 1e9
+        SPILL_LIMIT = _parse_spill_limit(max_gb)
+        _spill_resolved.clear()
+
+def _parse_spill_limit(value):
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "auto"
+    gb = float(value)
+    if gb < 0:
+        raise ValueError(f"density spill limit: a number of GB >= 0 or 'auto', not {value!r}")
+    return gb
+
+def _remove_stale_spill(directory):
+    """removes the spill files (dens_<pid>_*, memo_<pid>_*) of processes that no longer exist"""
+    import re
+    removed, n_bytes = 0, 0
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        m = re.match(r"(?:dens|memo)_(\d+)_.*\.(?:pkl|npy)$", name)
+        if m is None or int(m.group(1)) == os.getpid():
+            continue
+        try:
+            os.kill(int(m.group(1)), 0)
+            continue                                   # (alive, or not ours to signal: kept)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            continue
+        path = os.path.join(directory, name)
+        try:
+            n_bytes += os.path.getsize(path)
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(f"density spill: removed {removed} files ({n_bytes / 1e9:.1f} GB) of finished processes from {directory}",
+              flush=True)
+
+def _spill_limit():
+    """(limit, reserve) in bytes of the spill in SPILL_DIR, resolved on first use (see SPILL_LIMIT)"""
+    import shutil
+    if SPILL_DIR in _spill_resolved:
+        return _spill_resolved[SPILL_DIR]
+    os.makedirs(SPILL_DIR, exist_ok=True)
+    _remove_stale_spill(SPILL_DIR)
+    free = shutil.disk_usage(SPILL_DIR).free + _spill_bytes[0]
+    usable = SPILL_FREE_FRACTION * free
+    setting = _parse_spill_limit(SPILL_LIMIT)
+    if setting == "auto":
+        limit, how = usable, f"auto: {SPILL_FREE_FRACTION:.0%} of the free space"
+    else:
+        limit, how = min(setting * 1e9, usable), f"{setting:g} GB set"
+        if setting * 1e9 > usable:
+            print(f"WARNING: density spill limit {setting:g} GB above {SPILL_FREE_FRACTION:.0%} of the free space of "
+                  f"{SPILL_DIR} ({free / 1e9:.1f} GB free): limited to {usable / 1e9:.1f} GB", flush=True)
+    _spill_resolved[SPILL_DIR] = (limit, SPILL_RESERVE_FRACTION * free)
+    print(f"density spill {SPILL_DIR}: limit {limit / 1e9:.1f} GB ({how}; {free / 1e9:.1f} GB free)", flush=True)
+    return _spill_resolved[SPILL_DIR]
+
+def _spill_fits(n_bytes):
+    """a new spill file of n_bytes stays within the limit and leaves the reserve free"""
+    import shutil
+    limit, reserve = _spill_limit()
+    if _spill_bytes[0] + n_bytes > limit:
+        return False
+    try:
+        return shutil.disk_usage(SPILL_DIR).free - n_bytes >= reserve
+    except OSError:
+        return False
 
 def native_summary():
     s = NATIVE_STATS
@@ -139,29 +231,95 @@ def _remove_spill(files, sizes):
             pass
 
 def set_kernel_memo_limit(n_bytes):
-    """the byte limit of the kernel memo (0 or None: off, the memo is emptied)"""
+    """the byte limit of the kernel memo (0 or None: off, the memo and its spill are emptied)"""
     global KERNEL_MEMO_BYTES
     KERNEL_MEMO_BYTES = 0.0 if n_bytes is None else float(n_bytes)
-    _kernel_memo_evict(KERNEL_MEMO_BYTES)
+    if KERNEL_MEMO_BYTES > 0:
+        _kernel_memo_evict(KERNEL_MEMO_BYTES)
+    else:
+        clear_kernel_memo()
 
 def clear_kernel_memo():
-    _kernel_memo_evict(0)
+    _kernel_memo_evict(0, spill=False)
+    _remove_memo_spill(list(_kernel_memo_spilled))
 
-def _kernel_memo_evict(limit, provider_id=None):
+def _remove_memo_spill(keys):
+    for k in keys:
+        fname, n_bytes, _ = _kernel_memo_spilled.pop(k)
+        try:
+            os.remove(fname)
+        except OSError:
+            pass
+        _spill_bytes[0] -= n_bytes
+
+def _spill_memo_entry(k, result, dt):
+    """writes one dropped memo entry to the spill (True if it is there)"""
+    if k in _kernel_memo_spilled:
+        return True
+    if SPILL_DIR is None or os.getpid() != _MEMO_PID or not _spill_fits(result.nbytes):
+        return False
+    import time
+    t0 = time.perf_counter()
+    fname = os.path.join(SPILL_DIR, f"memo_{os.getpid()}_{len(_kernel_memo_spilled)}_{KERNEL_MEMO_STATS['spilled']}.npy")
+    try:
+        os.makedirs(SPILL_DIR, exist_ok=True)
+        np.save(fname, result, allow_pickle=False)
+    except OSError as err:
+        print(f"WARNING: kernel memo spill to {SPILL_DIR} failed ({err})", flush=True)
+        try:
+            os.remove(fname)
+        except OSError:
+            pass
+        return False
+    _kernel_memo_spilled[k] = (fname, result.nbytes, dt)
+    _spill_bytes[0] += result.nbytes
+    KERNEL_MEMO_STATS["spilled"] += 1
+    KERNEL_MEMO_STATS["spill write s"] += time.perf_counter() - t0
+    return True
+
+def _kernel_memo_get(k):
+    """(result, dt) of a memo key from memory or from the spill (then back in memory), None if neither"""
+    hit = _kernel_memo.get(k)
+    if hit is not None:
+        _kernel_memo.move_to_end(k)
+        return hit
+    if k not in _kernel_memo_spilled:
+        return None
+    import time
+    t0 = time.perf_counter()
+    fname, _, dt = _kernel_memo_spilled[k]
+    try:
+        result = np.load(fname, allow_pickle=False)
+    except (OSError, ValueError):
+        _remove_memo_spill([k])
+        return None
+    result.flags.writeable = False
+    KERNEL_MEMO_STATS["spill hits"] += 1
+    KERNEL_MEMO_STATS["spill read s"] += time.perf_counter() - t0
+    _kernel_memo[k] = (result, dt)
+    _kernel_memo_bytes[0] += result.nbytes
+    _kernel_memo_evict(KERNEL_MEMO_BYTES)
+    return result, dt
+
+def _kernel_memo_evict(limit, provider_id=None, spill=True):
     if provider_id is not None:
         for k in [k for k in _kernel_memo if k[0] == provider_id]:
             _kernel_memo_bytes[0] -= _kernel_memo.pop(k)[0].nbytes
+        _remove_memo_spill([k for k in _kernel_memo_spilled if k[0] == provider_id])
         return
     while _kernel_memo and _kernel_memo_bytes[0] > limit:
-        _, (dropped, _) = _kernel_memo.popitem(last=False)
+        k, (dropped, dt) = _kernel_memo.popitem(last=False)
         _kernel_memo_bytes[0] -= dropped.nbytes
-        KERNEL_MEMO_STATS["dropped"] += 1
+        if not (spill and _spill_memo_entry(k, dropped, dt)):
+            KERNEL_MEMO_STATS["dropped"] += 1
 
 def kernel_memo_summary():
     s = KERNEL_MEMO_STATS
     return (f"{s['hits']} hits (saved about {s['saved s']:.1f} s), {s['stored']} stored, {s['dropped']} dropped, "
             f"{s['too large']} too large; {len(_kernel_memo)} kept, {_kernel_memo_bytes[0] / 1e9:.2f} GB "
-            f"(limit {KERNEL_MEMO_BYTES / 1e9:.2f} GB)")
+            f"(limit {KERNEL_MEMO_BYTES / 1e9:.2f} GB)"
+            + (f"; spill: {s['spilled']} written ({s['spill write s']:.1f} s), {s['spill hits']} read back "
+               f"({s['spill read s']:.1f} s), {len(_kernel_memo_spilled)} on disk" if s["spilled"] else ""))
 
 from hummr_dens import fast_np
 from hummr_dens import sigma_route
@@ -1024,10 +1182,9 @@ class StreamedDensities:
                                                        for r in restrict),
                    arr.shape, arr.dtype.str, hashlib.blake2b(arr.view(np.uint8).ravel(), digest_size=16).digest())
         if KERNEL_MEMO_BYTES > 0:
-            hit = _kernel_memo.get((id(self), key))
+            hit = _kernel_memo_get((id(self), key))
             if hit is not None:
                 result, dt = hit
-                _kernel_memo.move_to_end((id(self), key))
                 KERNEL_MEMO_STATS["hits"] += 1
                 KERNEL_MEMO_STATS["saved s"] += dt
                 _count(self, "kernel_memo_hits")
@@ -1067,9 +1224,17 @@ class StreamedDensities:
                 self._transient_bytes() if KERNEL_CHUNK_BYTES is None else KERNEL_CHUNK_BYTES
         per_ket = 8 * len(bra_vecs) * self.n_act ** (len(name) - 2) * KERNEL_REST_PATHS
         chunk = len(ket_vecs) if limit is None or len(name) < 4 else max(1, int(limit // per_ket))
-        if chunk >= len(ket_vecs) and restrict is None and KERNEL_BATCH and len(name) >= BATCH_MIN_OPS:
-            result = self._kernel_batched(name, channel, bra_sector, ket_sector, bra_vecs, ket_vecs, slot_axis, tensor,
-                                          swapped)
+        if restrict is None and KERNEL_BATCH and len(name) >= BATCH_MIN_OPS:
+            # (with ket chunks as well: each chunk one batched pass, the companions' results kept per chunk; before
+            #  2026-11-28 the chunked calls were not batched, every tensor a pass of its own over all chunks)
+            if chunk >= len(ket_vecs):
+                result = self._kernel_batched(name, channel, bra_sector, ket_sector, bra_vecs, ket_vecs, slot_axis,
+                                              tensor, swapped)
+            else:
+                result = np.concatenate([np.asarray(self._kernel_batched(
+                                             name, channel, bra_sector, ket_sector, bra_vecs, ket_vecs[k0:k0 + chunk],
+                                             slot_axis, tensor, swapped, ket_range=(k0, k0 + chunk)))
+                                         for k0 in range(0, len(ket_vecs), chunk)], axis=1)
         elif chunk >= len(ket_vecs):
             result = self.fragment.contract_density_sector(name.count("c"), name.count("a"), channel[3], bra_sector,
                                                            ket_sector, bra_vecs, ket_vecs, channel, slot_axis, tensor,
@@ -1086,13 +1251,15 @@ class StreamedDensities:
         result *= 1.0 / cg                   # CG convention (in place, the array is new)
         return result
 
-    def _kernel_batched(self, name, channel, bra_sector, ket_sector, bra_vecs, ket_vecs, old_axis, tensor, swapped):
+    def _kernel_batched(self, name, channel, bra_sector, ket_sector, bra_vecs, ket_vecs, old_axis, tensor, swapped,
+                        ket_range=None):
         """
         hummr's kernel for one tensor, together with the other tensors this density type was contracted with on the
         same slots before (the same pattern for another sector pair or channel): stacked along an extra free axis,
         the density chains of one pass serve all of them (naphthalene dimer XR[2]: the 5-index types with the four
         V blocks of dV1 and V on their slots); the results of the others are kept until they are requested
-        (BATCH_MEMO_FRACTION of the budget, least recently computed dropped)
+        (BATCH_MEMO_FRACTION of the budget, least recently computed dropped); ket_range: the kets are the chunk
+        (start, stop) of the ket sector (its results and those of the companions are kept per chunk)
         """
         # (canonical axis order of the tensor: the axes of the contracted slots in slot order, then its free axes in
         #  their order, which keeps the output layout; requests contracting the same slots then share a stack)
@@ -1104,7 +1271,8 @@ class StreamedDensities:
         for j, slot in enumerate(i for i, a in enumerate(old_axis) if a >= 0):
             slot_axis[slot] = j
         pattern = (name, swapped, tuple(slot_axis), tensor.shape)
-        sector = (bra_sector, ket_sector, tuple(channel))
+        sector = (bra_sector, ket_sector, tuple(channel), ket_range)
+        first_chunk = ket_range is None or ket_range[0] == 0    # (the usage counts once per call, not per chunk)
         tkey = (tensor.shape, hash(tensor.tobytes()))
         memo = self._batch_memo.pop((pattern, sector, tkey), None)
         recipe = self._batch_recipes.setdefault(pattern, OrderedDict())
@@ -1113,7 +1281,7 @@ class StreamedDensities:
                   [(k[1] % 100000, e[1]) for k, e in recipe.items()], flush=True)
         if memo is not None:
             self._batch_bytes -= memo.nbytes
-            if tkey in recipe:
+            if tkey in recipe and first_chunk:
                 recipe[tkey][1] = 0    # (used: stays a companion)
             _count(self, "batch_hits", 1)
             return memo
@@ -1121,7 +1289,8 @@ class StreamedDensities:
         others = [(k, e[0]) for k, e in recipe.items()
                   if k != tkey and e[1] < BATCH_MAX_UNUSED and (pattern, sector, k) not in self._batch_memo]
         args = (name.count("c"), name.count("a"), channel[3], bra_sector, ket_sector, bra_vecs, ket_vecs, channel, slot_axis)
-        recipe[tkey] = [tensor, 0]
+        if tkey not in recipe or first_chunk:
+            recipe[tkey] = [tensor, 0]
         recipe.move_to_end(tkey)
         while len(recipe) > BATCH_MAX_TENSORS:
             recipe.popitem(last=False)
@@ -1133,7 +1302,7 @@ class StreamedDensities:
         _count(self, "batched", 1)
         _count(self, "batch_rows", len(others))
         for i, (k, _) in enumerate(others, start=1):
-            if k in recipe:
+            if k in recipe and first_chunk:
                 recipe[k][1] += 1
             part = np.ascontiguousarray(result[..., i])
             self._batch_memo[(pattern, sector, k)] = part
@@ -1199,7 +1368,7 @@ class StreamedDensities:
         if SPILL_DIR is None or not self._spill_ok or key in self._spilled or os.getpid() != self._owner_pid:
             return
         n_bytes = sum(array.nbytes for array in data.values())
-        if _spill_bytes[0] + n_bytes > SPILL_BYTES:
+        if not _spill_fits(n_bytes):
             NATIVE_STATS["spill full"] += 1
             return
         import pickle, time

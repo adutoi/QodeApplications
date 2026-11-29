@@ -30,6 +30,10 @@ first starts from the union selected so far, see select_spaces seed_runs) are co
 The embedding only biases the selected space: the XR Hamiltonian is built from the bare fragment integrals, and the
 densities do not depend on the Hamiltonian.  All runs use the orbitals of the given input (MaxIter 0), so that the
 CFGs of the different runs refer to the same orbitals.
+Optionally (select_spaces seed_sectors) the first run of a sector starts from the CFGs of the sectors selected before
+it, and (given_cfgs, e.g. from spaces_from_other) the spaces of another, slightly distorted molecule are used as they
+are or as the seed of the selection.  Every selection directory keeps the input and orbitals it was selected with
+(selection_input.inp, selection_orbitals.C0), which spaces_from_other maps onto the orbitals of another molecule.
 """
 
 from __future__ import annotations
@@ -157,7 +161,7 @@ def selection_runs(sector, environments, field_strength, include_fields=True, fi
 
 def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_strength=1e-3, scratch_dir="selection",
                   hummr_exe=None, hci_options=None, include_fields=True, field_axes="xyz", field_signs=(+1, -1),
-                  seed_runs=True, seed_spaces=None, seed_sectors=False):
+                  seed_runs=True, seed_spaces=None, reuse=True, seed_sectors=False, given_cfgs=None, given_mode="use"):
     """
     Union of the independent HCI selections (see module docstring) for every sector of one (unique) fragment.
     input_file:     hummr input of the fragment (orbital guess, basis, frozen core/active space as for XR)
@@ -180,12 +184,26 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                     e.g. the selected spaces of the same molecule at a slightly different geometry (another crystal
                     site: pentacene 0/2 of the herringbone cluster, 94% common CFGs; the seeded bare run converges in
                     ~4 iterations and lowers the energies below the unseeded selection).  hummr keeps every seed CFG
-                    (no deselection), so the union contains the seed.
-    seed_sectors:   True: without a seed_spaces entry, the bare run of a sector starts from the unions of the sectors
-                    selected before with the same number of electrons (other multiplicity), restricted to the CFGs
-                    with at least mult - 1 open shells.  Off by default: as hummr keeps the seed CFGs, this inflates
-                    the space with CFGs of the other multiplicity (pentacene (22,22) eps 1e-3: only 58% of the
-                    compatible singlet CFGs are in the triplet selection, the triplet space would grow by 41%)
+                    (no deselection), so the union contains the seed.  Takes precedence over seed_sectors for its sectors.
+    reuse:          sectors whose union already exists in scratch_dir from a selection with the same settings (the
+                    key of the input file contents, epsilon, the roots, environments and field settings, stored as
+                    <scratch_dir>/union_c<charge>_m<mult>.key) are read instead of selected again
+    seed_sectors:   (default False) the first run of every sector starts from the CFGs of the sectors selected before it
+                    (the sectors in the order of increasing |charge|, then multiplicity): those with the same number of
+                    electrons directly, those with one electron more / less with one electron removed / added in every
+                    possible way (seed_cfgs_from_sectors); only CFGs that can carry the multiplicity.  NOTE: this gives
+                    significantly bigger selected spaces (hummr keeps the seed CFGs and selects on top of them, and the
+                    ionized / attached CFGs of the neighbouring sectors are many more than a sector selects on its own),
+                    with correspondingly more expensive densities and XR terms; the default selects every sector from
+                    its own guess configuration.  Moreover a seeded sector adds little to its seed and need not contain
+                    the CFGs its own selection finds.  Test (7_triplet_b fragment A, eps 1e-3, bare runs; CSFs plain /
+                    seeded): c0 m1 840 / 840 (first, unseeded), c0 m3 1494 / 1234 (not a superset), c+1 m2 909 / 3123,
+                    c-1 m2 1437 / 3753 (not a superset)
+    given_cfgs:     optional {charge: {mult: set of CFGs}} in the orbitals of this input (e.g. the spaces of a slightly
+                    distorted molecule mapped onto them, spaces_from_other), for the sectors they contain:
+    given_mode:     "use" (default): given_cfgs is the space of the sector, no selection run;
+                    "seed": the selection of the sector starts from given_cfgs (its first run; the union then also
+                    contains them, i.e. a superset of the given space)
     Returns {charge: {mult: set of CFGs}} and writes the unions to <scratch_dir>/union_c<charge>_m<mult>.cfgs
     (to be read with HCICFGsFname).
     """
@@ -194,52 +212,97 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
     hummr_exe = hummr_exe or default_hummr_exe()
     base_blocks = read_blocks(input_file)
     selected = {}
-    done = {}           # (charge, mult): union, the sectors selected so far (seed_sectors)
     block = {name.lower(): lines for name, lines in base_blocks}
     n_orb, n_el0 = int(_get_keyword(block["casscf"], "NOrb")[0]), int(_get_keyword(block["casscf"], "NEl")[0])
     charge0 = int((_get_keyword(block["general"], "Charge") or ["0"])[0])
-    for charge, mults in sectors.items():
-        for mult in mults:
-            n_el = n_el0 - (charge - charge0)
-            if n_full_csfs(n_orb, n_el, mult) <= n_roots[charge][mult]:
-                # (no more CSFs than roots: nothing to select, and hummr's HCI refuses to start; the full space)
-                union = full_cfgs(n_orb, n_el, mult)
-                print(f"selection c{charge}_m{mult}: full space ({len(union)} CFGs, "
-                      f"{n_full_csfs(n_orb, n_el, mult)} CSFs <= {n_roots[charge][mult]} roots), no selection run",
-                      flush=True)
-                (scratch_dir / f"union_c{charge}_m{mult}.cfgs").write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
-                selected.setdefault(charge, {})[mult] = union
-                continue
-            union = set()
-            seed = None
-            if seed_spaces is not None and seed_spaces.get(charge, {}).get(mult):
-                seed = set(seed_spaces[charge][mult])
-            elif seed_sectors:
-                seed = {cfg for (chg, mlt), cfgs in done.items() if n_el0 - (chg - charge0) == n_el
-                        for cfg in cfgs if sum(c not in "02" for c in cfg) >= mult - 1}
-            first = True
-            for name, charges, field in selection_runs((charge, mult), environments, field_strength, include_fields,
-                                                       field_axes, field_signs):
-                point_charge_file = None
-                if charges is not None:
-                    point_charge_file = f"{name}.pc"
-                    (scratch_dir / point_charge_file).write_text(
-                        "".join(f"{q:.10f} {x:.10f} {y:.10f} {z:.10f}\n" for q, (x, y, z) in charges))
-                cfgs_in = None
-                start = seed if (first and seed) else (union if seed_runs else None)
-                first = False
-                if start:
-                    cfgs_in = f"{name}.seed.cfgs"
-                    (scratch_dir / cfgs_in).write_text("".join(f"{cfg}\n" for cfg in sorted(start)))
-                blocks = selection_input(base_blocks, charge, mult, n_roots[charge][mult], epsilon, f"{name}.cfgs",
-                                         point_charge_file=point_charge_file, field=field, hci_options=hci_options,
-                                         cfgs_in=cfgs_in)
-                cfgs = run_selection(blocks, name, scratch_dir, hummr_exe)
-                print(f"selection {name}: {len(cfgs)} CFGs ({len(cfgs - union)} new)", flush=True)
-                union |= cfgs
-            (scratch_dir / f"union_c{charge}_m{mult}.cfgs").write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
+    import hashlib, json
+    # (the orbitals enter through the guess file the input names: its contents are part of the key)
+    guess = _get_keyword(block["general"], "OrbGuessName")
+    guess_path = None if guess is None else (Path(input_file).parent / guess[0])
+    guess_hash = hashlib.sha1(guess_path.read_bytes()).hexdigest() if guess_path is not None and guess_path.exists() else None
+    if given_mode not in ("use", "seed"):
+        raise ValueError(f"select_spaces: given_mode {given_mode!r} (use or seed)")
+    # (the input and orbitals of this selection, for spaces_from_other of a similar molecule)
+    (scratch_dir / "selection_input.inp").write_text(Path(input_file).read_text())
+    if guess_path is not None and guess_path.exists():
+        (scratch_dir / "selection_orbitals.C0").write_bytes(guess_path.read_bytes())
+    cfgs_hash = lambda cfgs: None if cfgs is None else hashlib.sha1("\n".join(sorted(cfgs)).encode()).hexdigest()
+    order = [(charge, mult) for charge, mults in sectors.items() for mult in mults]
+    if seed_sectors:
+        order.sort(key=lambda cm: (abs(cm[0]), cm[0] < 0, cm[1]))
+    for charge, mult in order:
+        n_el = n_el0 - (charge - charge0)
+        given = None if given_cfgs is None else given_cfgs.get(charge, {}).get(mult)
+        if given is not None:
+            bad = [cfg for cfg in given if len(cfg) != n_orb or sum(map(int, cfg)) != n_el]
+            if bad:
+                raise ValueError(f"select_spaces: given CFGs of c{charge}_m{mult} do not fit {n_orb} orbitals / {n_el} "
+                                 f"electrons (e.g. {bad[0]})")
+            given = set(mult_compatible(given, mult))
+        seed = set()
+        if seed_spaces is not None and seed_spaces.get(charge, {}).get(mult):
+            seed = set(seed_spaces[charge][mult])
+        elif seed_sectors:
+            done = {(c, m): selected[c][m] for c, by_mult in selected.items() for m in by_mult}
+            seed = seed_cfgs_from_sectors(done, n_el0, charge0, charge, mult)
+        if given is not None and given_mode == "seed":
+            seed |= given
+        key = hashlib.sha1(json.dumps([Path(input_file).read_text(), charge, mult, n_roots[charge][mult], epsilon,
+                                       environments, field_strength, include_fields, field_axes, list(field_signs),
+                                       seed_runs, hci_options, guess_hash]
+                                      + ([] if not seed else [cfgs_hash(seed)])
+                                      + ([] if given is None or given_mode != "use" else ["use", cfgs_hash(given)]),
+                                      sort_keys=True, default=str).encode()).hexdigest()
+        union_file, key_file = scratch_dir / f"union_c{charge}_m{mult}.cfgs", scratch_dir / f"union_c{charge}_m{mult}.key"
+        if reuse and union_file.exists() and key_file.exists() and key_file.read_text().strip() == key:
+            selected.setdefault(charge, {})[mult] = set(union_file.read_text().split())
+            print(f"selection c{charge}_m{mult}: {len(selected[charge][mult])} CFGs read from {union_file} "
+                  f"(same settings)", flush=True)
+            continue
+        if n_full_csfs(n_orb, n_el, mult) <= n_roots[charge][mult]:
+            # (no more CSFs than roots: nothing to select, and hummr's HCI refuses to start; the full space)
+            union = full_cfgs(n_orb, n_el, mult)
+            print(f"selection c{charge}_m{mult}: full space ({len(union)} CFGs, "
+                  f"{n_full_csfs(n_orb, n_el, mult)} CSFs <= {n_roots[charge][mult]} roots), no selection run",
+                  flush=True)
+            union_file.write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
+            key_file.write_text(key + "\n")
             selected.setdefault(charge, {})[mult] = union
-            done[charge, mult] = union
+            continue
+        if given is not None and given_mode == "use":
+            union = given
+            print(f"selection c{charge}_m{mult}: {len(union)} given CFGs used (no selection run)", flush=True)
+            union_file.write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
+            key_file.write_text(key + "\n")
+            selected.setdefault(charge, {})[mult] = union
+            continue
+        union = set()
+        if seed:
+            print(f"selection c{charge}_m{mult}: seeded with {len(seed)} CFGs"
+                  + (" (seed spaces)" if seed_spaces is not None and seed_spaces.get(charge, {}).get(mult)
+                     else " (other sectors)" if seed_sectors else "")
+                  + (" (given)" if given is not None else ""), flush=True)
+        for name, charges, field in selection_runs((charge, mult), environments, field_strength, include_fields,
+                                                   field_axes, field_signs):
+            point_charge_file = None
+            if charges is not None:
+                point_charge_file = f"{name}.pc"
+                (scratch_dir / point_charge_file).write_text(
+                    "".join(f"{q:.10f} {x:.10f} {y:.10f} {z:.10f}\n" for q, (x, y, z) in charges))
+            cfgs_in = None
+            start = (union if seed_runs else set()) | (seed if not union else set())
+            if start:
+                cfgs_in = f"{name}.seed.cfgs"
+                (scratch_dir / cfgs_in).write_text("".join(f"{cfg}\n" for cfg in sorted(start)))
+            blocks = selection_input(base_blocks, charge, mult, n_roots[charge][mult], epsilon, f"{name}.cfgs",
+                                     point_charge_file=point_charge_file, field=field, hci_options=hci_options,
+                                     cfgs_in=cfgs_in)
+            cfgs = run_selection(blocks, name, scratch_dir, hummr_exe)
+            print(f"selection {name}: {len(cfgs)} CFGs ({len(cfgs - union)} new)", flush=True)
+            union |= cfgs
+        union_file.write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
+        key_file.write_text(key + "\n")
+        selected.setdefault(charge, {})[mult] = union
     return selected
 
 def read_spaces(directory, sectors):
@@ -284,6 +347,104 @@ def full_cfgs(n_orb, n_el, mult):
     from itertools import product
     return {"".join(map(str, occ)) for occ in product((0, 1, 2), repeat=n_orb)
             if sum(occ) == n_el and n_csfs(["".join(map(str, occ))], mult) > 0}
+
+def mult_compatible(cfgs, mult):
+    """the CFGs with at least one CSF of the multiplicity (open shells >= 2S, same parity)"""
+    return [cfg for cfg in cfgs if n_csfs([cfg], mult) > 0]
+
+def shift_cfgs(cfgs, delta):
+    """the CFGs with one electron removed (delta = -1) or added (delta = +1) in every possible orbital"""
+    if delta not in (-1, +1):
+        raise ValueError(f"shift_cfgs: delta {delta} (+1 or -1)")
+    out = set()
+    for cfg in cfgs:
+        for i, occ in enumerate(cfg):
+            new = int(occ) + delta
+            if 0 <= new <= 2:
+                out.add(cfg[:i] + str(new) + cfg[i + 1:])
+    return out
+
+def seed_cfgs_from_sectors(done, n_el0, charge0, charge, mult):
+    """
+    seed CFGs of the sector (charge, mult) from the sectors selected so far (done: {(charge, mult): CFGs}): those with
+    the same number of electrons directly, those with one electron more / less through shift_cfgs; only CFGs that can
+    carry the multiplicity (select_spaces seed_sectors)
+    """
+    seed = set()
+    for (c, m), cfgs in done.items():
+        delta = c - charge          # (electrons of this sector minus those of the selected one)
+        if delta == 0:
+            seed |= set(cfgs)
+        elif abs(delta) == 1:
+            seed |= shift_cfgs(cfgs, delta)
+    return set(mult_compatible(seed, mult))
+
+def relabel_cfgs(cfgs, perm):
+    """CFGs in the orbitals of another molecule -> in the own orbitals: own orbital j = other orbital perm[j]"""
+    return {"".join(cfg[i] for i in perm) for cfg in cfgs}
+
+def spaces_from_other(other_dir, input_file, ao_overlap, sectors, min_overlap=0.9, printout=print):
+    """
+    The selected spaces of another (e.g. slightly distorted) molecule, mapped onto the active orbitals of this one.
+    other_dir:   a selection directory of select_spaces (union_c<chg>_m<mult>.cfgs, selection_input.inp,
+                 selection_orbitals.C0) of a molecule with the same atoms in the same order and frame (aligned
+                 coordinates: the orbitals are compared through the AO overlap of this geometry), basis and active
+                 space
+    input_file:  the hummr input of this molecule (its OrbGuessName orbitals, as for select_spaces)
+    ao_overlap:  the AO overlap matrix at the geometry of this molecule
+    sectors:     {charge: [mult, ...]}: the sectors wanted (those missing in other_dir are left out)
+    The active orbitals are matched by their overlap M = C_other^T S_AO C_own (the AO overlap of this geometry; for a
+    small distortion close to a signed permutation): the assignment with the largest |M| (linear_sum_assignment), the
+    CFG strings relabelled accordingly.  If an assigned |M| is below min_overlap (orbitals that mix under the distortion,
+    e.g. near-degenerate ones, or a different active space), the mapping is not unique and nothing is returned.
+    Tested (cached 1e-5 selections of the N2-activation b cut): 7_triplet_b <-> 7_singlet_b (atoms displaced by up to
+    0.58 A): smallest assigned |M| 0.91 / 0.92, the mapped spaces contain 87 - 93 % of the CSFs the other point
+    selects itself (fragment B 100 %); TS3_4_b <-> 4_b (other frame, 12 A): |M| < 0.06, rejected.
+    Returns ({charge: {mult: set of CFGs}} or None, report string).
+    """
+    from scipy.optimize import linear_sum_assignment
+    from hummr_dens.pybind_interface import frozen_core_from_input
+    other_dir = Path(other_dir)
+    files = [other_dir / "selection_input.inp", other_dir / "selection_orbitals.C0"]
+    if not all(f.exists() for f in files):
+        return None, f"{other_dir}: no selection_input.inp / selection_orbitals.C0 (selected before they were written)"
+
+    def orbitals(path):
+        with open(path, "rb") as fh:
+            shape = tuple(int(n) for n in np.fromfile(fh, dtype=np.int32, count=2))
+            return np.fromfile(fh, dtype=float, count=shape[0] * shape[1]).reshape(shape)
+    guess = None
+    for name, lines in read_blocks(input_file):
+        if name.lower() == "general":
+            guess = _get_keyword(lines, "OrbGuessName")
+    if guess is None:
+        return None, f"{input_file}: no OrbGuessName"
+    own_path = Path(guess[0]) if Path(guess[0]).is_absolute() else Path(input_file).parent / guess[0]
+    C_own, C_other = orbitals(own_path), orbitals(files[1])
+    S = np.asarray(ao_overlap)
+    if C_own.shape[0] != S.shape[0] or C_other.shape[0] != S.shape[0]:
+        return None, f"AO dimensions differ (own {C_own.shape[0]}, other {C_other.shape[0]}, overlap {S.shape[0]})"
+    core_own, act_own, nel_own, chg_own = frozen_core_from_input(input_file, C_own.shape[1])
+    core_oth, act_oth, nel_oth, chg_oth = frozen_core_from_input(files[0], C_other.shape[1])
+    if (act_own, nel_own, chg_own) != (act_oth, nel_oth, chg_oth):
+        return None, (f"different active spaces (own {act_own} orbitals / {nel_own} electrons / charge {chg_own}, other "
+                      f"{act_oth} / {nel_oth} / {chg_oth})")
+    M = C_other[:, core_oth:core_oth + act_oth].T @ S @ C_own[:, core_own:core_own + act_own]
+    rows, cols = linear_sum_assignment(-np.abs(M))
+    perm = np.empty(act_own, int)
+    perm[cols] = rows
+    assigned = np.abs(M[perm, np.arange(act_own)])
+    report = (f"active orbitals mapped (smallest assigned |overlap| {assigned.min():.3f}, orbital {int(assigned.argmin())}"
+              + ("" if np.array_equal(perm, np.arange(act_own)) else f"; reordered: {[int(i) for i in perm]}") + ")")
+    if assigned.min() < min_overlap:
+        return None, report + f": below {min_overlap}, the orbitals do not correspond one to one"
+    out = {}
+    for charge, mults in sectors.items():
+        for mult in mults:
+            f = other_dir / f"union_c{charge}_m{mult}.cfgs"
+            if f.exists():
+                out.setdefault(charge, {})[mult] = relabel_cfgs(f.read_text().split(), perm)
+    return out, report
 
 def selected_csf_indices(csf_layout, selected):
     """

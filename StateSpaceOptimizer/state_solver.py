@@ -24,6 +24,7 @@ from state_gradients import state_gradients, get_slices#, get_adapted_overlaps
 from state_screening import state_screening, orthogonalize, conf_decoder, is_singlet
 
 import numpy as np
+import opt_einsum as oe
 #import pickle
 import scipy as sp
 
@@ -69,8 +70,8 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
         for chg0 in monomer_charges[0]:
             for chg1 in monomer_charges[1]:
                 full[d_slices[0][chg0], d_slices[1][chg1], d_slices[0][chg0], d_slices[1][chg1]] +=\
-                    np.einsum("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                    np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+                    oe.contract("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                    oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
 
         full = full.reshape(n_states[0] * n_states[1],
                             n_states[0] * n_states[1])
@@ -106,8 +107,8 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
         #print(get_large_elems(target_vecs[0]))
         #print(get_large_elems(target_vecs[1]))
 
-        dens_mats = [[np.einsum("ij,kj->ik", vec, vec) for vec in target_vecs],  # contract over frag_b part
-                     [np.einsum("ij,ik->jk", vec, vec) for vec in target_vecs]]  # contract over frag_a part
+        dens_mats = [[oe.contract("ij,kj->ik", vec, vec) for vec in target_vecs],  # contract over frag_b part
+                     [oe.contract("ij,ik->jk", vec, vec) for vec in target_vecs]]  # contract over frag_a part
 
         dens_eigpairs = [[sort_eigen(sp.linalg.eigh(mat), order="descending") for mat in dens_mats[frag]] for frag in range(2)]
         # the following is tricky...
@@ -144,7 +145,7 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
                 large_vec_map_[d_slices[frag][chg], c_slices[frag][chg]] = state_coeffs[frag][chg]
             large_vec_map.append(large_vec_map_)
 
-        new_vecs = [np.einsum("ij,jp->ip", np.array(new_large_vecs[frag]), large_vec_map[frag]) for frag in range(2)]
+        new_vecs = [oe.contract("ij,jp->ip", np.array(new_large_vecs[frag]), large_vec_map[frag]) for frag in range(2)]
         
         mixed_states = {}
         chg_sorted_keepers = [{chg: [] for chg in monomer_charges[frag]} for frag in range(2)]
@@ -220,7 +221,7 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
         gs_energy_a, gradient_states_a, dl_prev, dr_prev = state_gradients(frag_ind, ints, dens_builder_stuff, dens, monomer_charges, n_threads=n_threads, xr_order=xr_order, dets=dets, grad_level=grad_level, target_state=target_state)
         if dets:
             # decompress gradients again into full configuration space
-            gradient_states_a = {chg: np.einsum("iq,qp->ip", grad, dets[chg]) for chg, grad in gradient_states_a.items()}
+            gradient_states_a = {chg: oe.contract("iq,qp->ip", grad, dets[chg]) for chg, grad in gradient_states_a.items()}
         
         ########################################################
         # Application of the derivatives as enlarged basis for H
@@ -279,24 +280,24 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
             for chg1 in monomer_charges[1]:
                 #(state,state)
                 full[mat_sl_first[0][chg0], mat_sl_first[1][chg1], mat_sl_first[0][chg0], mat_sl_first[1][chg1]] +=\
-                    np.einsum("ij,kl->ikjl", H1[0][mat_sl_first[0][chg0], mat_sl_first[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                    np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][mat_sl_first[1][chg1], mat_sl_first[1][chg1]])
+                    oe.contract("ij,kl->ikjl", H1[0][mat_sl_first[0][chg0], mat_sl_first[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                    oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][mat_sl_first[1][chg1], mat_sl_first[1][chg1]])
                 #(state,grad)
                 if frag_ind == 0:
-                    term = np.einsum("ij,kl->ikjl", H1[0][mat_sl_first[0][chg0], mat_sl_latter[0][chg0]], np.eye(state_dict[1][chg1]))
+                    term = oe.contract("ij,kl->ikjl", H1[0][mat_sl_first[0][chg0], mat_sl_latter[0][chg0]], np.eye(state_dict[1][chg1]))
                 else:
-                    term = np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][mat_sl_first[1][chg1], mat_sl_latter[1][chg1]])
+                    term = oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][mat_sl_first[1][chg1], mat_sl_latter[1][chg1]])
                 full[mat_sl_first[0][chg0], mat_sl_first[1][chg1], mat_sl_latter[0][chg0], mat_sl_latter[1][chg1]] += term
                 #(grad,state)
                 if frag_ind == 0:
-                    term = np.einsum("ij,kl->ikjl", H1[0][mat_sl_latter[0][chg0], mat_sl_first[0][chg0]], np.eye(state_dict[1][chg1]))
+                    term = oe.contract("ij,kl->ikjl", H1[0][mat_sl_latter[0][chg0], mat_sl_first[0][chg0]], np.eye(state_dict[1][chg1]))
                 else:
-                    term = np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][mat_sl_latter[1][chg1], mat_sl_first[1][chg1]])
+                    term = oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][mat_sl_latter[1][chg1], mat_sl_first[1][chg1]])
                 full[mat_sl_latter[0][chg0], mat_sl_latter[1][chg1], mat_sl_first[0][chg0], mat_sl_first[1][chg1]] += term
                 #(grad,grad)
                 full[mat_sl_latter[0][chg0], mat_sl_latter[1][chg1], mat_sl_latter[0][chg0], mat_sl_latter[1][chg1]] +=\
-                    np.einsum("ij,kl->ikjl", H1[0][mat_sl_latter[0][chg0], mat_sl_latter[0][chg0]], np.eye(grad_dict_map[1][chg1])) +\
-                    np.einsum("ij,kl->ikjl", np.eye(grad_dict_map[0][chg0]), H1[1][mat_sl_latter[1][chg1], mat_sl_latter[1][chg1]])
+                    oe.contract("ij,kl->ikjl", H1[0][mat_sl_latter[0][chg0], mat_sl_latter[0][chg0]], np.eye(grad_dict_map[1][chg1])) +\
+                    oe.contract("ij,kl->ikjl", np.eye(grad_dict_map[0][chg0]), H1[1][mat_sl_latter[1][chg1], mat_sl_latter[1][chg1]])
 
         full = full.reshape(n_states[0] * n_states[1],
                             n_states[0] * n_states[1])
@@ -335,8 +336,8 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
         #print(get_large_elems(target_vecs[0]))
         #print(get_large_elems(target_vecs[1]))
 
-        dens_mats = [[np.einsum("ij,kj->ik", vec, vec) for vec in target_vecs],  # contract over frag_b part
-                     [np.einsum("ij,ik->jk", vec, vec) for vec in target_vecs]]  # contract over frag_a part
+        dens_mats = [[oe.contract("ij,kj->ik", vec, vec) for vec in target_vecs],  # contract over frag_b part
+                     [oe.contract("ij,ik->jk", vec, vec) for vec in target_vecs]]  # contract over frag_a part
 
         dens_eigpairs = [[sort_eigen(sp.linalg.eigh(mat), order="descending") for mat in dens_mats[frag]] for frag in range(2)]
         # the following is tricky...
@@ -389,7 +390,7 @@ def optimize_states(max_iter, xr_order, dens_builder_stuff, ints, n_occ, n_orbs,
         for chg in monomer_charges[1 - frag_ind]:
             large_vec_map[1 - frag_ind][d_slices[1 - frag_ind][chg], c_slices[1 - frag_ind][chg]] = state_coeffs[1 - frag_ind][chg]
 
-        new_vecs = [np.einsum("ij,jp->ip", np.array(keepers[frag]), large_vec_map[frag]) for frag in range(2)]
+        new_vecs = [oe.contract("ij,jp->ip", np.array(keepers[frag]), large_vec_map[frag]) for frag in range(2)]
         
         mixed_states = {}
         chg_sorted_keepers = [{chg: [] for chg in monomer_charges[frag]} for frag in range(2)]

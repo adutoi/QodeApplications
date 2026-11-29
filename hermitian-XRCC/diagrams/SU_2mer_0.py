@@ -16,6 +16,7 @@
 #    along with QodeApplications.  If not, see <http://www.gnu.org/licenses/>.
 #
 import numpy    # needs to go when u100 finally cleaned up
+import opt_einsum as oe
 from XR_tensor import raw
 from .diagram_hack import state_indices, no_result
 
@@ -43,7 +44,7 @@ def u100(X, special_processing=None):
             X.ca0pq_U1pq(i0,j0)
             )
         # delta(i1,j1), i.e. the overlap <i1|j1> for different bra and ket state sets
-        tensor[:,:,:,:] = numpy.einsum("ij,kl->ikjl", res, X.overlap[1])
+        tensor[:,:,:,:] = oe.contract("ij,kl->ikjl", res, X.overlap[1])
     if special_processing is None:
         get_standard(result)
     elif special_processing <= 1:
@@ -67,7 +68,7 @@ def u100(X, special_processing=None):
                 result = numpy.transpose(result, (1,0,2,3))
             else:
                 raise ValueError("One of the if statements needs to be True!")
-            result = numpy.einsum("abii->ab", result)
+            result = oe.contract("abii->ab", result)
     elif special_processing > 1:
         if no_result(X, contract="bra"):
             result = []
@@ -89,7 +90,7 @@ def u100(X, special_processing=None):
                 result = numpy.transpose(result, (0,1,3,2))
             else:
                 raise ValueError("One of the if statements needs to be True!")
-            result = numpy.einsum("iiab->ab", result)
+            result = oe.contract("iiab->ab", result)
     else:
         raise ValueError(f"special processing {special_processing} can not be handled")
     return result

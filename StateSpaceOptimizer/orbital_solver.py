@@ -47,6 +47,7 @@ from state_solver import optimize_states
 import XR_tensor
 
 import numpy as np
+import opt_einsum as oe
 import scipy as sp
 import pickle
 
@@ -146,8 +147,8 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
         for chg0 in monomer_charges[0]:
             for chg1 in monomer_charges[1]:
                 full[d_slices[0][chg0], d_slices[1][chg1], d_slices[0][chg0], d_slices[1][chg1]] +=\
-                    np.einsum("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                    np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+                    oe.contract("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                    oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
 
         full = full.reshape(n_states[0] * n_states[1],
                             n_states[0] * n_states[1])
@@ -409,7 +410,7 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
 
     #for i in range(2):
     #    BeN[i].basis.MOcoeffs = np.concatenate((BeN[i].basis.MOcoeffs, BeN[i].basis.MOcoeffs))
-    #    BeN[i].basis.MOcoeffs = np.einsum("ij,ik->kj", BeN[i].basis.MOcoeffs, U[i*18:(i+1)*18, i*18:(i+1)*18])  # this is the contraction from the paper, but maybe it's U @ phi instead of phi @ U
+    #    BeN[i].basis.MOcoeffs = oe.contract("ij,ik->kj", BeN[i].basis.MOcoeffs, U[i*18:(i+1)*18, i*18:(i+1)*18])  # this is the contraction from the paper, but maybe it's U @ phi instead of phi @ U
     #    BeN[i].basis.n_spatial_orb = 18
     #    BeN[i].basis.core = [0, 9]
     #new_ints = get_ints(BeN, project_core, int_timer, spin_ints=False)
@@ -445,7 +446,7 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
             #upper_dual_grad = x_new + lag_prev + scale * lag_new
             dl_tmp, dr_tmp, ints_tmp = apply_x(x_new, new_ints, scale)
             #lag_new *= scale
-            XR_energies[-1] += np.einsum("ij,ij->", lag_prev + scale * off_diag_blocks(lag_new), scale * off_diag_blocks(x_new))
+            XR_energies[-1] += oe.contract("ij,ij->", lag_prev + scale * off_diag_blocks(lag_new), scale * off_diag_blocks(x_new))[()]
             if XR_energies[-1] - XR_energies[-2] < 1e-8:
                 break
             scale *= 0.2
@@ -490,10 +491,10 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
                 #print(np.linalg.norm(s[:18, 18:]))
                 #print(s_[(0,0)])
                 #print(s[:9,:9])
-                ov_pen_grad = 2 * overlap_pen * (np.einsum("pr,ps->rs", off_diag_blocks(s), s) + np.einsum("sq,rq->rs", off_diag_blocks(s), s))
+                ov_pen_grad = 2 * overlap_pen * (oe.contract("pr,ps->rs", off_diag_blocks(s), s) + oe.contract("sq,rq->rs", off_diag_blocks(s), s))
                 pen_grad += ov_pen_grad - ov_pen_grad.T
             if type(hess) != str:
-                #hess_pen_term = np.einsum("sq,pr->pqrs", mo_prevprev @ mo_prevprev.T, np.identity(pen_grad.shape[0]))  # not sure about this one
+                #hess_pen_term = oe.contract("sq,pr->pqrs", mo_prevprev @ mo_prevprev.T, np.identity(pen_grad.shape[0]))  # not sure about this one
                 #hess_pen_term = 1 * (hess_pen_term - np.transpose(hess_pen_term, (1,0,2,3)) - np.transpose(hess_pen_term, (0,1,3,2)) + np.transpose(hess_pen_term, (1,0,3,2)))
                 pen_hess = hess #+ hess_pen_term
             print("grad and pen_grad", np.linalg.norm(grad), np.linalg.norm(pen_grad))
@@ -503,19 +504,19 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
                 x_new = - pen_grad
             else:
                 #x_new = - np.linalg.inv(pen_hess.reshape(hess.shape[0] * hess.shape[1], hess.shape[2] * hess.shape[3])).reshape(hess.shape[0] * hess.shape[1], hess.shape[2] * hess.shape[3]) @ pen_grad
-                x_new = - np.einsum("ijkl,kl->ij", hess, pen_grad)  # this is only correct if hess has already been inverted
+                x_new = - oe.contract("ijkl,kl->ij", hess, pen_grad)  # this is only correct if hess has already been inverted
             #print("using only diagonal blocks of x!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
             #x_new = diag_blocks(x_new)
             #upper_dual_grad = x_new + lag_prev + scale * lag_new
             dl_tmp, dr_tmp, ints_tmp, mo_tmp, d_imag_norm = apply_x(x_new, new_ints, scale, mo_prev)
             if type(overlap_grad_term) != str:
                 S_tmp = get_xr_S(new_ints, dens, 0, monomer_charges)  # this is just for testing
-                #overlap_term_tmp = np.einsum("ij,ij->", dl_tmp, np.einsum("ijkl,kl->ij", S_tmp, dr_tmp))
+                #overlap_term_tmp = oe.contract("ij,ij->", dl_tmp, oe.contract("ijkl,kl->ij", S_tmp, dr_tmp))[()]
                 overlap_term_init = dl.reshape(S_tmp.shape[0]) @ S_tmp @ dr.reshape(S_tmp.shape[1])
                 print("check ov term (only 0th order with d_pre)", overlap_term_init)
                 #print("norms of dl, dr, S", np.linalg.norm(dl), np.linalg.norm(dr), np.linalg.norm(S_tmp))
                 S_tmp = get_xr_S(ints_tmp, dens, 0, monomer_charges)  # for now only do 1st order
-                #overlap_term_tmp = np.einsum("ij,ij->", dl_tmp, np.einsum("ijkl,kl->ij", S_tmp, dr_tmp))
+                #overlap_term_tmp = oe.contract("ij,ij->", dl_tmp, oe.contract("ijkl,kl->ij", S_tmp, dr_tmp))[()]
                 overlap_term_tmp_check = (dl_tmp.reshape(S_tmp.shape[0]) @ S_tmp @ dr_tmp.reshape(S_tmp.shape[1]))
                 print("check ov term (only 0th order with d_tmp)", overlap_term_tmp_check)
                 s_tmp = raw_int2(ints_tmp[0].S)
@@ -598,7 +599,7 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
             diis_mat[0, 0] = 0.
             for k, r1 in enumerate(self.x_history, 1):
                 for ll, r2 in enumerate(self.x_history, 1):
-                    diis_mat[k, ll] = np.einsum("ij,ij->", r1, r2)  #r1.dot(r2)
+                    diis_mat[k, ll] = oe.contract("ij,ij->", r1, r2)[()]  #r1.dot(r2)
                     diis_mat[ll, k] = diis_mat[k, ll]
             diis_rhs = np.zeros(diis_size)
             diis_rhs[0] = -1.0
@@ -624,7 +625,7 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
                 #diff.evaluate()
                 #rnorm = np.sqrt(diff.dot(diff))
                 # the following is sum_i c_i x_i - H_n sum_i ci grad_i
-                x = new_x - np.einsum("pqrs,rs->pq", hess_inv, new_grad)  # for bfgs update
+                x = new_x - oe.contract("pqrs,rs->pq", hess_inv, new_grad)  # for bfgs update
                 #x = new_x - new_grad  # for steepest descend update
             return x, new_grad, grad_norm
     
@@ -649,7 +650,7 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
     #grads_prev *= 0.02
     print("grads norm", np.linalg.norm(grads_prev))
     x_prev = - grads_prev
-    #x_prev = - np.einsum("pqrs,rs->pq", hess_inv, grads_prev)
+    #x_prev = - oe.contract("pqrs,rs->pq", hess_inv, grads_prev)
     print("x + x.T, x - x.T and norm(x)", np.linalg.norm(x_prev + x_prev.T), np.linalg.norm(x_prev - x_prev.T), np.linalg.norm(x_prev))
     #lag_prev = - off_diag_blocks(grads_prev)
 
@@ -728,14 +729,14 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
         # Here different literature says to use grads for the gradient and some other would use grads_prev
         Delta_g = grads_prev  #- grads_prev is not given because the derivatives are taken with respect to previous x = 0
         delta_x = x_prev  # instead of x_prev - x_prevprev
-        v = np.einsum("abcd,cd->ab", hess_inv, Delta_g)
+        v = oe.contract("abcd,cd->ab", hess_inv, Delta_g)
         # since x_{n-1} is set to zero, delta_n = x_n
-        alpha = 1 / np.einsum("ij,ij->", delta_x, Delta_g)
-        hess_update1 = (1 + alpha * np.einsum("ij,ij->", Delta_g, v)) * alpha * np.einsum("ij,kl->ijkl", delta_x, delta_x)
-        hess_update2 = alpha * (np.einsum("ij,kl->ijkl", delta_x, v) + np.einsum("ij,kl->ijkl", v, delta_x))
+        alpha = 1 / oe.contract("ij,ij->", delta_x, Delta_g)[()]
+        hess_update1 = (1 + alpha * oe.contract("ij,ij->", Delta_g, v)[()]) * alpha * oe.contract("ij,kl->ijkl", delta_x, delta_x)
+        hess_update2 = alpha * (oe.contract("ij,kl->ijkl", delta_x, v) + oe.contract("ij,kl->ijkl", v, delta_x))
         #hess_inv += hess_update1 - hess_update2  # without updating this is steepest descend ... maybe useful for checks
         #x_new = - grads
-        x_new = - np.einsum("pqrs,rs->pq", hess_inv, grads)
+        x_new = - oe.contract("pqrs,rs->pq", hess_inv, grads)
         #x = np.random.rand(*grads.shape)
         #x = x - x.T
         #x = 0.01 * x / np.linalg.norm(x)
@@ -772,7 +773,7 @@ def optimize_orbs(max_iter, xr_order, BeN, ints, dens, dens_builder_stuff, monom
                 lag_new = dual_disp[dual_disp.shape[1]:,:]
                 dl_tmp, dr_tmp, ints_tmp = apply_x(x_new, new_ints, scale)
                 #lag_new *= scale
-                XR_energies[-1] += np.einsum("ij,ij->", off_diag_blocks(lag_prev + scale * lag_new), off_diag_blocks(scale * x_new))
+                XR_energies[-1] += oe.contract("ij,ij->", off_diag_blocks(lag_prev + scale * lag_new), off_diag_blocks(scale * x_new))[()]
                 if XR_energies[-1] - XR_energies[-2] < 1e-8:
                     break
                 scale *= 0.2

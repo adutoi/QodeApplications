@@ -44,6 +44,7 @@ preconditioner.
 import time
 import itertools
 import numpy as np
+import opt_einsum as oe
 
 from qode.util import struct, timer
 
@@ -300,7 +301,7 @@ class MultiXR:
             for (i, j), by_ket in self.trans.items():
                 for gi2, gj2, M in by_ket.get((K[i], K[j]), ()):
                     if gi2 == K[i] and gj2 == K[j]:
-                        dm = np.einsum("uvuv->uv", M)
+                        dm = oe.contract("uvuv->uv", M)
                         shape = [1] * self.N
                         shape[i], shape[j] = dm.shape
                         D += dm.reshape(shape)

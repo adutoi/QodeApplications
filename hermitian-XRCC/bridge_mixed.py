@@ -102,21 +102,41 @@ class WeakOperators(object):
         self._reduced = ByteLRU(cache_bytes)
     def vectors(self, sector):
         return self.basis.basis[sector[0]][sector[1]]
-    def reduced(self, n_c, n_a, bra_sector, ket_sector, cache=True):
-        """{path: rho (bra, ket, active orbitals in layout order)} in the CG convention, lowering types (n_a >= n_c)"""
+    def reduced(self, n_c, n_a, bra_sector, ket_sector, cache=True, n_w=None):
+        """{path: rho (bra, ket, active orbitals in layout order)} in the CG convention, lowering types (n_a >= n_c);
+        n_w: only the first n_w (weak) orbitals on every slot (the elements with a strong orbital vanish between weak
+        states), formed by hummr without the others (XR_MIXED_WEAK_SLOTS=0: all orbitals)"""
+        n_act = self.fragment.n_act
+        if n_w is not None and (n_w >= n_act or not WEAK_SLOTS):
+            n_w = None
         def make():
             from hummr_dens.pybind_interface import cg_factor
             nb, nk = len(self.vectors(bra_sector)), len(self.vectors(ket_sector))
+            slots = None if n_w is None else [list(range(n_w))] * (n_c + n_a)
             # (XR_BRIDGE_MEMDEBUG: the RSS rise of the hummr call per type, and the largest bra x ket of the type)
             with _section(f"hummr density_sector n_c {n_c} n_a {n_a}"):
-                dens = self.fragment.density_sector(n_c, n_a, 0, bra_sector, ket_sector,
-                                                    list(self.vectors(bra_sector)), list(self.vectors(ket_sector)))
+                vb, vk = list(self.vectors(bra_sector)), list(self.vectors(ket_sector))
+                dens = self.fragment.density_sector(n_c, n_a, 0, bra_sector, ket_sector, vb, vk) if slots is None \
+                    else self.fragment.density_sector(n_c, n_a, 0, bra_sector, ket_sector, vb, vk, slot_orbitals=slots)
             if MEMDEBUG:
                 v = _mem_sizes.setdefault((n_c, n_a), [0, 0, 0])
                 v[0] = max(v[0], nb * nk); v[1] = max(v[1], sum(np.asarray(r).nbytes for r in dens.values()))
                 v[2] += 1
-            return {channel[4]: np.asarray(rho) / cg_factor(channel) for channel, rho in dens.items()}
-        return self._reduced.get((n_c, n_a, bra_sector, ket_sector), make) if cache else make()
+            # (the CG factor divided out in place, channel by channel: before, a divided copy of all channels was
+            #  made while hummr's arrays were alive, twice the density at the peak; the arrays are fresh from hummr,
+            #  NumPy-owned or, packed, owned by a capsule)
+            out = {}
+            for channel in list(dens):
+                rho = np.asarray(dens.pop(channel))
+                cg = cg_factor(channel)
+                if rho.flags.writeable:
+                    np.divide(rho, cg, out=rho)
+                else:
+                    rho = rho / cg
+                out[channel[4]] = rho
+            return out
+        key = (n_c, n_a, bra_sector, ket_sector) + (() if n_w is None else (n_w,))
+        return self._reduced.get(key, make) if cache else make()
     def element(self, legs, bra_sector, ket_sector, M2b, M2k):
         """<w_bra S M2b/2| prod legs |w_ket S' M2k/2> (bra, ket, active orbital of every leg), legs [(kind, spin)] in
         layout order (all c before all a)"""
@@ -271,11 +291,18 @@ def _layout_density_impl(op, kinds, bsec, ksec, n_w):
     if N_ket < na or N_ket - na + nc > 2 * n_act:
         return {}
     cut = (slice(None), slice(None)) + (slice(0, n_w),) * L
-    red = op.reduced(nc, na, b, k, cache=False)
-    if lowering:
-        return {path: np.ascontiguousarray(rho[cut]) for path, rho in red.items()}
-    return {path: np.ascontiguousarray(rho[cut].transpose([1, 0] + [2 + (L - 1 - j) for j in range(L)]))
-            for path, rho in red.items()}
+    # (hummr forms them over the weak orbitals only, see WeakOperators.reduced; the channels one by one, so that
+    #  the full and the cut or transposed array of only one channel coexist)
+    red = op.reduced(nc, na, b, k, cache=False, n_w=n_w)
+    out = {}
+    for path in list(red):
+        rho = red.pop(path)
+        if rho.shape[2:] != (n_w,) * L:
+            rho = rho[cut]
+        out[path] = np.ascontiguousarray(rho) if lowering else \
+            np.ascontiguousarray(rho.transpose([1, 0] + [2 + (L - 1 - j) for j in range(L)]))
+        rho = None
+    return out
 
 
 def _scaled_pair_contract(spec_a, a, spec_b, b, scale_letters, w, out):
@@ -414,6 +441,8 @@ BATCH_E_FLOPS = float(os.environ.get("XR_MIXED_BATCH_E_FLOPS", "2e7"))
 # XR_BRIDGE_MEMDEBUG=1: the RSS above the entry of each _section (sampled every 20 ms by _MemSampler, attributed to
 # all open sections): _mem_sections[name] = [largest rise above the entry, largest RSS within], printed by compute
 MEMDEBUG = os.environ.get("XR_BRIDGE_MEMDEBUG", "") == "1"
+# open densities of the weak states formed over the weak orbitals only (WeakOperators.reduced); 0: over all, cut here
+WEAK_SLOTS = os.environ.get("XR_MIXED_WEAK_SLOTS", "1") != "0"
 _mem_sections, _sec_stack, _mem_sizes = {}, [], {}
 
 def _rss():
@@ -707,7 +736,7 @@ class MixedEvaluator(object):
             ops.append(np.pad(self.sw, (0, n_orig - len(self.sw)))); specs.append(letters[d])
         H_legs = [j for sub in "AB" for j in order if legs[j][0] == sub and legs[j][2] not in S_letters]
         H_out = "".join(letters[legs[j][2]] for j in H_legs)
-        J = weight * np.einsum(",".join(specs) + "->" + H_out, *ops)
+        J = weight * oe.contract(",".join(specs) + "->" + H_out, *ops)
         if n_wf[0] != n_wf[1]:
             # a moved leg lands on the other fragment: its axis to that fragment's weak orbitals (beyond the pairs zero)
             for ax, j in enumerate(H_legs):
@@ -740,7 +769,7 @@ class MixedEvaluator(object):
             for t in sorted({r[1] for r in roles[0] + roles[1] if r[0] == "S"}):
                 ops.append(np.diag(sw)); specs.append(S_letters[t])
             out = "".join(S_letters[r[1]][f] if r[0] == "S" else r[1] for f in (0, 1) for r in roles[f])
-            return np.einsum(",".join(specs) + "->" + out, *ops).reshape(-1)
+            return oe.contract(",".join(specs) + "->" + out, *ops).reshape(-1)
         return self._wcache.get((key, m), make)
     def _structures(self, select):
         """{structure key: structure data with J per weak order}"""
@@ -863,8 +892,11 @@ class MixedEvaluator(object):
             mask = None if self.keep is None else tuple(tuple(r[0] for r in st["roles"][f]) for f in (0, 1))
             by_kinds.setdefault((st["kinds"], mask), []).append(key)
         self._coef = {}
-        # fragment A's transitions outside, B's inside (as XR_term.dimer_matrix): the large open densities of A are held
-        # for all of B's transitions (_held), those of B are left to the cache
+        # the transitions of one fragment (the outer one) outside, the other's inside: the large open densities of the
+        # outer fragment are held for all transitions of the inner one (_held), those of the inner one are left to the
+        # cache.  The outer fragment is the one with the more expensive open densities (_choose_outer; before
+        # 2026-11-28 always A: 4_a borylene|N2 K1, B the larger, ccaaa / cccaa of B rebuilt ~920 times, 820 s of 2702 s)
+        self._outer = self._choose_outer(quads)
         self._held, self._held_at = {}, None
         # XR_BRIDGE_MEMDEBUG=1: the peak RSS per tenth of the quads and what the caches hold (in GB)
         mon = None
@@ -899,14 +931,16 @@ class MixedEvaluator(object):
                           f"tb {_deep_bytes(self._tb_blocks) / 1e9:.2f}{hp}", flush=True)
                     mon.peak = mon.rss()
                     y_max[0] = 0
-                if self._held_at != (wA, wAk):
-                    self._held, self._held_at = {}, (wA, wAk)
-                    mine[0] = owns("mixed", (wA, wAk))
+                h = self._outer
+                outer = (wA, wAk) if h == 0 else (wB, wBk)
+                if self._held_at != outer:
+                    self._held, self._held_at = {}, outer
+                    mine[0] = owns("mixed", outer)
                     if mine[0] and bridge_parallel._unit_log is not None:
-                        nq = sum(1 for q in quads if q[:2] == (wA, wAk))
-                        vb, vk = self.ops[0].vectors(wA), self.ops[0].vectors(wAk)
-                        bridge_parallel.unit_start("mixed", (wA, wAk), orders=sorted(self.orders), n_quads=nq,
-                                                   model=self._unit_cost(quads, (wA, wAk)),
+                        nq = sum(1 for q in quads if self._outer_of(q) == outer)
+                        vb, vk = self.ops[h].vectors(outer[0]), self.ops[h].vectors(outer[1])
+                        bridge_parallel.unit_start("mixed", outer, orders=sorted(self.orders), n_quads=nq,
+                                                   model=self._unit_cost(quads, outer),
                                                    nA=len(vb) * len(vk), nAb=len(vb), nAk=len(vk),
                                                    csfAb=len(vb[0]) if len(vb) else 0, csfAk=len(vk[0]) if len(vk) else 0,
                                                    dN=wAk[0] - wA[0])
@@ -947,7 +981,7 @@ class MixedEvaluator(object):
                         continue
                     with _section("open densities (numpy route)"):
                         DA = self._held_density(0, kinds[0], (wA, wAk))
-                        DB = self._density(1, kinds[1], wB, wBk)
+                        DB = self._held_density(1, kinds[1], (wB, wBk))
                     rows = [r for r in C if r[2] in DA and r[3] in DB]
                     if not rows:
                         continue
@@ -985,25 +1019,42 @@ class MixedEvaluator(object):
               f"{self._dens.summary()}", flush=True)
         mixed_stats_report(f"orders {sorted(self.orders)}, {len(quads)} quads")
         return out
+    def _outer_of(self, q):
+        """the transition of the outer fragment in the quad q = (bra A, ket A, bra B, ket B)"""
+        return tuple(q[:2]) if self._outer == 0 else tuple(q[2:4])
+    def _choose_outer(self, quads):
+        """the fragment whose transitions run outside (0 or 1; XR_MIXED_OUTER forces one): the one whose open densities
+        cost more, as the sum over its distinct transitions of states x states x the geometric mean of the CSF
+        dimensions (the inner fragment's open densities are requested once per transition of the outer one)"""
+        env = os.environ.get("XR_MIXED_OUTER", "")
+        if env in ("0", "1"):
+            return int(env)
+        cost = [0.0, 0.0]
+        for f in (0, 1):
+            for bs, ks in {(q[2 * f], q[2 * f + 1]) for q in quads}:
+                vb, vk = self.ops[f].vectors(bs), self.ops[f].vectors(ks)
+                if len(vb) and len(vk):
+                    cost[f] += len(vb) * len(vk) * np.sqrt(len(vb[0]) * len(vk[0]))
+        return int(cost[1] > cost[0])
     def _unit_cost(self, quads, a):
-        """(bridge_parallel) the predicted cost of the run of quads of the transition a of fragment A: per quad the
-        states of both transitions times the geometric means of the CSF dimensions of A and of B (summed)"""
+        """(bridge_parallel) the predicted cost of the run of quads of the transition a of the outer fragment: per quad
+        the states of both transitions times the geometric means of the CSF dimensions of A and of B (summed)"""
         def size(f, sec):
             v = self.ops[f].vectors(sec)
             return len(v), (len(v[0]) if len(v) else 0)
-        (nAb, cAb), (nAk, cAk) = size(0, a[0]), size(0, a[1])
         cost = 0.0
         for q in quads:
-            if q[:2] != a:
+            if self._outer_of(q) != a:
                 continue
-            (nBb, cBb), (nBk, cBk) = size(1, q[2]), size(1, q[3])
+            (nAb, cAb), (nAk, cAk), (nBb, cBb), (nBk, cBk) = (size(f, q[i]) for i, f in enumerate((0, 0, 1, 1)))
             cost += nAb * nAk * nBb * nBk * (np.sqrt(cAb * cAk) + np.sqrt(cBb * cBk))
         return cost
     def _quad_order(self, quads):
-        """the quads in the order of the loop: sorted (serial), or with several workers grouped by the transition of
-        A, the groups in the order of their predicted cost (largest first, so the dynamic claims end balanced)"""
+        """the quads in the order of the loop: sorted by the transition of the outer fragment first (serial), or with
+        several workers grouped by that transition, the groups in the order of their predicted cost (largest first, so
+        the dynamic claims end balanced)"""
         import bridge_parallel
-        items = sorted(quads.items(), key=lambda q: repr(q[0]))
+        items = sorted(quads.items(), key=lambda q: (repr(self._outer_of(q[0])), repr(q[0])))
         if bridge_parallel.workers() <= 1:
             return items
         groups, cost, sizes = {}, {}, {}
@@ -1014,9 +1065,10 @@ class MixedEvaluator(object):
             return sizes[f, sec]
         for q in items:
             (wA, wAk, wB, wBk) = q[0]
-            groups.setdefault((wA, wAk), []).append(q)
+            a = self._outer_of(q[0])
+            groups.setdefault(a, []).append(q)
             (nAb, cAb), (nAk, cAk), (nBb, cBb), (nBk, cBk) = size(0, wA), size(0, wAk), size(1, wB), size(1, wBk)
-            cost[wA, wAk] = cost.get((wA, wAk), 0.0) + nAb * nAk * nBb * nBk * (np.sqrt(cAb * cAk) + np.sqrt(cBb * cBk))
+            cost[a] = cost.get(a, 0.0) + nAb * nAk * nBb * nBk * (np.sqrt(cAb * cAk) + np.sqrt(cBb * cBk))
         order = sorted(groups, key=lambda a: (-cost[a], repr(a)))
         return [q for a in order for q in groups[a]]
     def _scale_budgets(self, factor):
@@ -1053,16 +1105,46 @@ class MixedEvaluator(object):
         for m, Ym in by_m.items():
             Yp0 = next(iter(Ym.values()))
             nA, nAk, nB, nBk = Yp0.shape
-            dK = nAk * nBk
+            dK, dB = nAk * nBk, nA * nB
             ks = sorted({pi % len(Lk) for pi in Ym})
-            GK = np.zeros((len(rows_K), len(ks) * dK))                     # (rows_K, len(ks) dK)
+            bs = [b for b in sorted({pi // len(Lk) for pi in Ym}) if len(rows_of[Lb[b]])]
+            # (the route by flop count: dense, G_b (Y_b G_K^T) with G_K over all kets (zeros outside each ket key's
+            #  rows), or block by block, each ket key with its own rows and the cheaper order of the two products;
+            #  the latter if it needs less than half the flops: 4_a borylene|N2 K1, projection 1127 s of 2702 s)
+            rK = len(rows_K)
+            r_k = {k: len(rows_of[Lk[k]]) for k in ks}
+            n_bk = {b: sum(1 for k in ks if (b * len(Lk) + k) in Ym) for b in bs}
+            dense = sum(dB * len(ks) * dK * rK + len(rows_of[Lb[b]]) * dB * rK for b in bs)
+            blocks = sum(min(dB * dK * r_k[k] + len(rows_of[Lb[b]]) * dB * r_k[k],
+                             len(rows_of[Lb[b]]) * dB * dK + len(rows_of[Lb[b]]) * dK * r_k[k])
+                         for b in bs for k in ks if (b * len(Lk) + k) in Ym)
+            R = np.zeros((len(rows_B), rK))
+            if blocks < 0.5 * dense:
+                cols = {k: np.searchsorted(rows_K, rows_of[Lk[k]]) for k in ks}
+                _count("projection route blocks", 1)
+                for b in bs:
+                    Gb = groups[Lb[b]]
+                    rb = np.searchsorted(rows_B, rows_of[Lb[b]])
+                    Rb = np.zeros((len(rb), rK))
+                    for k in ks:
+                        Yp = Ym.get(b * len(Lk) + k)
+                        if Yp is None:
+                            continue
+                        Y2 = Yp.transpose(0, 2, 1, 3).reshape(dB, dK)
+                        Gk = groups[Lk[k]]
+                        if dB * dK * r_k[k] + len(rb) * dB * r_k[k] <= len(rb) * dB * dK + len(rb) * dK * r_k[k]:
+                            Rb[:, cols[k]] += Gb @ (Y2 @ Gk.T)
+                        else:
+                            Rb[:, cols[k]] += (Gb @ Y2) @ Gk.T
+                    R[rb] += Rb
+                out[m][np.ix_(rows_B, rows_K)] += R
+                continue
+            _count("projection route dense", 1)
+            GK = np.zeros((rK, len(ks) * dK))                              # (rows_K, len(ks) dK)
             for j, k in enumerate(ks):
                 GK[np.searchsorted(rows_K, rows_of[Lk[k]]), j * dK:(j + 1) * dK] = groups[Lk[k]]
-            R = np.zeros((len(rows_B), len(rows_K)))
-            for b in sorted({pi // len(Lk) for pi in Ym}):
-                if not len(rows_of[Lb[b]]):
-                    continue
-                Yrow = np.zeros((nA * nB, len(ks) * dK))
+            for b in bs:
+                Yrow = np.zeros((dB, len(ks) * dK))
                 Yrow5 = Yrow.reshape(nA, nB, len(ks), nAk, nBk)     # (a view: each block written once, transposed)
                 for j, k in enumerate(ks):
                     Yp = Ym.get(b * len(Lk) + k)
@@ -1183,10 +1265,10 @@ class MixedEvaluator(object):
         # where it is kept (all paths: the held densities for A, the cache for B; otherwise it is rebuilt for every
         # transition of the other fragment, Be2 cc-pVDZ: 1.3 GB ccaa four times, 39 s instead of 18 s for the weak
         # orders 0 and 1); otherwise the hummr contractions per structure
-        dense = (f == 0 and kinds_f in self._held) or (f, kinds_f) + secs[f] in self._dens.data
+        dense = (f == self._outer and kinds_f in self._held) or (f, kinds_f) + secs[f] in self._dens.data
         if not dense and path_bytes <= self.dense_bytes:
             n_paths = len({qf for _, qf, _ in terms})
-            fits = n_paths * path_bytes <= (self.held_bytes if f == 0 else self._dens.max_bytes)
+            fits = n_paths * path_bytes <= (self.held_bytes if f == self._outer else self._dens.max_bytes)
             dense = len({(w, qf) for w, qf, _ in terms}) >= (DENSE_MIN_STRUCTURES if fits else DENSE_MIN_REBUILT) * n_paths
         # (dense: the open density of f, fetched once for all structures of this call, all of the same leg kinds)
         with _section("  hummr route: open density of f"):
@@ -1408,9 +1490,9 @@ class MixedEvaluator(object):
         key = (f, kinds, repr(roles), repr(qf), bsec, ksec, _digest(J))
         return self._memo.get(key, make)
     def _held_density(self, f, kinds, sec):
-        """the open density of fragment f, held for the current transition of A (f = 0, within held_bytes in
-        total), otherwise from the cache"""
-        if f == 0:
+        """the open density of fragment f, held for the current transition of the outer fragment (f = _outer, within
+        held_bytes in total), otherwise from the cache"""
+        if f == getattr(self, "_outer", 0):
             if kinds not in self._held:
                 D = self._density(f, kinds, *sec)
                 if sum(ByteLRU._size(v) for v in self._held.values()) + ByteLRU._size(D) <= self.held_bytes:

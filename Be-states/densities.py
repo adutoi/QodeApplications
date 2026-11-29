@@ -17,6 +17,7 @@
 #
 
 import numpy
+import opt_einsum as oe
 import multiprocessing
 from qode.util           import sort_eigen
 from qode.util.PyC       import Double
@@ -226,7 +227,7 @@ def _build_tensors(states, n_orbs, n_elec_0, thresh, options, xr_order, dets, n_
     densities["KetCoeffs"] = {}  # this name is misleading ... rename to Coeffs or StateCoeffs in next iteration
     for chg in states:
         if dets:
-            densities["KetCoeffs"][(chg,chg)] = XR_tensor.init(numpy.einsum("kp,ip->ik", dets[chg], states[chg].coeffs))
+            densities["KetCoeffs"][(chg,chg)] = XR_tensor.init(oe.contract("kp,ip->ik", dets[chg], states[chg].coeffs))
         else:
             densities["KetCoeffs"][(chg,chg)] = XR_tensor.init(states[chg].coeffs)
 

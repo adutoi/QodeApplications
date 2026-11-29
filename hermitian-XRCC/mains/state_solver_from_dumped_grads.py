@@ -20,6 +20,7 @@ from   get_xr_result import get_xr_states, get_xr_H, get_xr_states_from_H
 import qode.util
 
 import numpy as np
+import opt_einsum as oe
 import pickle
 
 # choose which density routine to use in the following
@@ -178,7 +179,7 @@ def optimize_states(displacement, max_iter):
     H1, H2 = get_xr_H(ints, dens, 0)
     #gs_en, gs_vec = get_xr_states(ints, dens, 0)
     #print(gs_en)
-    H_00 = H2.reshape((n, n, n, n)) + np.einsum("ij,kl->ikjl", H1[0], np.eye(n)) + np.einsum("ij,kl->ikjl", np.eye(n), H1[1])
+    H_00 = H2.reshape((n, n, n, n)) + oe.contract("ij,kl->ikjl", H1[0], np.eye(n)) + oe.contract("ij,kl->ikjl", np.eye(n), H1[1])
     eigvals, eigvecs = np.linalg.eig(H_00)
     print(np.real(np.min(eigvals)), np.imag(np.min(eigvals)))
     
@@ -191,21 +192,21 @@ def optimize_states(displacement, max_iter):
 
     #overlap_psi_grad = np.zeros((n, n))
     #for chg in monomer_charges[0]:
-    #    overlap_psi_grad[d_slices[chg], d_slices[chg]] = np.einsum("ik,jk->ij", tot_a_coeffs[chg][:state_dict[chg]],
+    #    overlap_psi_grad[d_slices[chg], d_slices[chg]] = oe.contract("ik,jk->ij", tot_a_coeffs[chg][:state_dict[chg]],
     #                                                                            tot_a_coeffs[chg][state_dict[chg]:])
-    H_01 = H2.reshape((n, n, n, n)) + np.einsum("ij,kl->ikjl", H1[0], np.eye(n))  # second term is zero, because overlap between psi_A and grad_A is zero
+    H_01 = H2.reshape((n, n, n, n)) + oe.contract("ij,kl->ikjl", H1[0], np.eye(n))  # second term is zero, because overlap between psi_A and grad_A is zero
     
     #(1,0)
     # here one could make use of the hermitian conjugation for the densities taken from (0,1)
     dens[0] = densities.build_tensors(*dens_builder_stuff[0], n_threads=n_threads,
                                       coeffs=[ortho_grad_coeffs, {}])
     H1, H2 = get_xr_H(ints, dens, 0)
-    H_10 = H2.reshape((n, n, n, n)) + np.einsum("ij,kl->ikjl", H1[0], np.eye(n))  # second term is zero, because overlap between psi_A and grad_A is zero
+    H_10 = H2.reshape((n, n, n, n)) + oe.contract("ij,kl->ikjl", H1[0], np.eye(n))  # second term is zero, because overlap between psi_A and grad_A is zero
     #(1,1)
     dens[0] = densities.build_tensors(*dens_builder_stuff[0], n_threads=n_threads,
                                       coeffs=[ortho_grad_coeffs, ortho_grad_coeffs])
     H1, H2 = get_xr_H(ints, dens, 0)
-    H_11 = H2.reshape((n, n, n, n)) + np.einsum("ij,kl->ikjl", H1[0], np.eye(n)) + np.einsum("ij,kl->ikjl", np.eye(n), H1[1])
+    H_11 = H2.reshape((n, n, n, n)) + oe.contract("ij,kl->ikjl", H1[0], np.eye(n)) + oe.contract("ij,kl->ikjl", np.eye(n), H1[1])
 
     # put it all together
     upper = np.concatenate((H_00, H_01), axis=2)
@@ -221,8 +222,8 @@ def optimize_states(displacement, max_iter):
     for chg0 in monomer_charges[0]:
         for chg1 in monomer_charges[1]:
             og_H[d_slices[0][chg0], d_slices[1][chg1], d_slices[0][chg0], d_slices[1][chg1]] +=\
-                np.einsum("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+                oe.contract("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
 
     og_en_diag, _ = np.linalg.eig(og_H.reshape(n**2, n**2))
     print("original energies from FCI vs custom diag", og_en, np.min(og_en_diag))
@@ -239,8 +240,8 @@ def optimize_states(displacement, max_iter):
         for chg1 in monomer_charges[1]:
             test_mat[d_slices[0][chg0], d_slices[1][chg1], d_slices[0][chg0], d_slices[1][chg1]] +=\
                 H2_[d_slices_first[0][chg0], d_slices[1][chg1], d_slices_first[0][chg0], d_slices[1][chg1]] +\
-                np.einsum("ij,kl->ikjl", H1[0][d_slices_first[0][chg0], d_slices_first[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+                oe.contract("ij,kl->ikjl", H1[0][d_slices_first[0][chg0], d_slices_first[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
         
     gs_en_check, gs_vec_check = np.linalg.eig(test_mat)
     print("og en", og_en, "custom H build with full diag", np.real(np.min(gs_en_check)))
@@ -269,18 +270,18 @@ def optimize_states(displacement, max_iter):
         for chg1 in monomer_charges[1]:
             #(0,0)
             full[d_slices_first[0][chg0], d_slices[1][chg1], d_slices_first[0][chg0], d_slices[1][chg1]] +=\
-                np.einsum("ij,kl->ikjl", H1[0][d_slices_first[0][chg0], d_slices_first[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+                oe.contract("ij,kl->ikjl", H1[0][d_slices_first[0][chg0], d_slices_first[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
             #(0,1)
             full[d_slices_first[0][chg0], d_slices[1][chg1], d_slices_latter[0][chg0], d_slices[1][chg1]] +=\
-                np.einsum("ij,kl->ikjl", H1[0][d_slices_first[0][chg0], d_slices_latter[0][chg0]], np.eye(state_dict[1][chg1]))
+                oe.contract("ij,kl->ikjl", H1[0][d_slices_first[0][chg0], d_slices_latter[0][chg0]], np.eye(state_dict[1][chg1]))
             #(1,0)
             full[d_slices_latter[0][chg0], d_slices[1][chg1], d_slices_first[0][chg0], d_slices[1][chg1]] +=\
-                np.einsum("ij,kl->ikjl", H1[0][d_slices_latter[0][chg0], d_slices_first[0][chg0]], np.eye(state_dict[1][chg1]))
+                oe.contract("ij,kl->ikjl", H1[0][d_slices_latter[0][chg0], d_slices_first[0][chg0]], np.eye(state_dict[1][chg1]))
             #(1,1)
             full[d_slices_latter[0][chg0], d_slices[1][chg1], d_slices_latter[0][chg0], d_slices[1][chg1]] +=\
-                np.einsum("ij,kl->ikjl", H1[0][d_slices_latter[0][chg0], d_slices_latter[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+                oe.contract("ij,kl->ikjl", H1[0][d_slices_latter[0][chg0], d_slices_latter[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
 
     full = full.reshape(2 * n**2, 2 * n**2)
     full_eigvals, full_eigvec = np.linalg.eig(full)
@@ -288,7 +289,7 @@ def optimize_states(displacement, max_iter):
 
     # no determine which elements of the eigvec to keep
     full_gs_vec = full_eigvec[0].reshape(2 * n, n)
-    dens_mat_a = np.einsum("ij,kj->ik", full_gs_vec, full_gs_vec)  # contract over frag_b part
+    dens_mat_a = oe.contract("ij,kj->ik", full_gs_vec, full_gs_vec)  # contract over frag_b part
     dens_eigvals, dens_eigvecs = qode.util.sort_eigen(np.linalg.eig(dens_mat_a))  # this sorts from low to high
     print(dens_eigvals)
     # choosing more states here at higher iterations, depending on the diagonal values might be a good way to slightly enlarge the state space if needed
@@ -304,7 +305,7 @@ def optimize_states(displacement, max_iter):
     for chg in monomer_charges[0]:
         large_vec_map[d_slices_first[0][chg], c_slices[0][chg]] = state_coeffs[0][chg]
         large_vec_map[d_slices_latter[0][chg], c_slices[0][chg]] = state_coeffs[0][chg]
-    new_vecs = np.einsum("ij,jp->ip", new_large_vecs, large_vec_map)
+    new_vecs = oe.contract("ij,jp->ip", new_large_vecs, large_vec_map)
     print(new_vecs.shape)
     new_coeffs = {chg: new_vecs[d_slices[0][chg], c_slices[0][chg]] for chg in monomer_charges[0]}
     #print(new_coeffs[1])

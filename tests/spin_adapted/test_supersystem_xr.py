@@ -8,6 +8,7 @@ assembled by SupersystemXR and its spectrum per total charge and spin is compare
 """
 import itertools
 import numpy as np
+import opt_einsum as oe
 import scipy.sparse as sp
 import pytest
 
@@ -184,7 +185,7 @@ def exact_spectrum(frag_pars, pair_pars, charge, mult, n):
     # S^2 = S- S+ + Sz^2 + Sz
     Spl = Spl.tocsr()
     Ssq = (Spl.T @ Spl + Sz @ Sz + Sz)[idx][:, idx].toarray()
-    s2 = np.einsum("ik,ij,jk->k", U, Ssq, U)
+    s2 = oe.contract("ik,ij,jk->k", U, Ssq, U)
     S = S2 / 2
     return np.sort(e[np.abs(s2 - S * (S + 1)) < 1e-6])[:n]
 

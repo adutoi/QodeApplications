@@ -9,6 +9,7 @@ Usage: python rhf_pi.py geom.xyz basis aux_basis n_pi_virt out.C0
 import xr_paths    # (the QodeApplications directories on sys.path)
 import sys
 import numpy as np
+import opt_einsum as oe
 from qode.atoms.integrals.external_engines.pybind_lible_ints import pli
 from qode.atoms.integrals.external_engines.pybind_lible_ints import lible_basis_name, _parse_geometry
 from pair_rotation import write_orbitals
@@ -65,9 +66,9 @@ def rhf(atoms, basis, aux, n_occ, conv=1e-9, max_iter=200):
     w, v = np.linalg.eigh(S)
     X = v / np.sqrt(w)
     def fock(D):
-        J = np.einsum("Pmn,P->mn", B, np.einsum("Pkl,kl->P", B, D))
-        BC = np.einsum("Pmk,kl->Pml", B, D)
-        K = np.einsum("Pml,Pnl->mn", BC, B)
+        J = oe.contract("Pmn,P->mn", B, oe.contract("Pkl,kl->P", B, D))
+        BC = oe.contract("Pmk,kl->Pml", B, D)
+        K = oe.contract("Pml,Pnl->mn", BC, B)
         return h + 2 * J - K
     e, Cp = np.linalg.eigh(X.T @ h @ X)
     C = X @ Cp

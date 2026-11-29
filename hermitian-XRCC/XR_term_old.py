@@ -17,6 +17,7 @@
 #
 
 import numpy
+import opt_einsum as oe
 from qode.util import recursive_looper, compound_range
 
 def _can_couple_to_target(multiplicities, target_mult):
@@ -173,7 +174,7 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                                 if x not in frags:
                                     operands.append(numpy.asarray(rho[m[x]]['overlap'][chg_x][mult_x]))
                                     subscripts.append(bra_l[x] + ket_l[x])
-                            block += numpy.einsum(",".join(subscripts) + "->" + "".join(bra_l + ket_l), *operands)
+                            block += oe.contract(",".join(subscripts) + "->" + "".join(bra_l + ket_l), *operands)
                             continue
                         for J in compound_range([range(n) for n in n_states_j], inactive=frags):    # with frags of interest inactive, i vs j does not matter here
                             for frag in frags:  J[frag] = full

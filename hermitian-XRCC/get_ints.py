@@ -16,6 +16,7 @@
 #    along with QodeApplications.  If not, see <http://www.gnu.org/licenses/>.
 #
 import numpy
+import opt_einsum as oe
 from qode.util               import struct
 from qode.util.PyC           import Double
 from qode.util.dynamic_array import dynamic_array, wrap, cached
@@ -306,8 +307,8 @@ def fold_frozen_core(fragments, ints, nuc):
         c = core[m]
         if not c:
             return numpy.zeros((len(act[m1]), len(act[m2])))
-        J = numpy.einsum("pcqc->pq", sub(ints.V, (m1, m, m2, m), [act[m1], c, act[m2], c]))
-        K = numpy.einsum("pccq->pq", sub(ints.V, (m1, m, m, m2), [act[m1], c, c, act[m2]]))
+        J = oe.contract("pcqc->pq", sub(ints.V, (m1, m, m2, m), [act[m1], c, act[m2], c]))
+        K = oe.contract("pccq->pq", sub(ints.V, (m1, m, m, m2), [act[m1], c, c, act[m2]]))
         return 4 * J - 2 * K
     # core energies, split into the fragment terms
     n_frag = len(frag_ids)
@@ -321,8 +322,8 @@ def fold_frozen_core(fragments, ints, nuc):
             E[max(m, n), min(m, n)] += 2 * numpy.trace(sub(ints.U, (n, m, m), [c, c]))
             d = core[n]
             if d:
-                J = numpy.einsum("cdcd->", sub(ints.V, (m, n, m, n), [c, d, c, d]))
-                K = numpy.einsum("cddc->", sub(ints.V, (m, n, n, m), [c, d, d, c]))
+                J = oe.contract("cdcd->", sub(ints.V, (m, n, m, n), [c, d, c, d]))[()]
+                K = oe.contract("cddc->", sub(ints.V, (m, n, n, m), [c, d, d, c]))[()]
                 E[max(m, n), min(m, n)] += 4 * J - 2 * K
     nuc_folded = numpy.array([[nuc[m1, m2] for m2 in frag_ids] for m1 in frag_ids], dtype=float)
     for m1 in frag_ids:
@@ -338,6 +339,56 @@ def fold_frozen_core(fragments, ints, nuc):
                       ranges=[frag_ids] * 4)
     val_fragments = [valence_fragment(f) for f in fragments]
     return val_fragments, struct(fragments=val_fragments, S=S, T=T, U=U, V=V), nuc_folded
+
+def cached_folded_exact(fragments, backend, orthonormalize_valence, nuc, compute):
+    """
+    compute() = fold_frozen_core(fragments, <exact fragment-MO integrals with the core projection>, nuc), read from the
+    disk cache if it was computed before for the same geometry, basis, fragment MO coefficients (to 1e-10), core and
+    active orbitals, backend and orthonormalize_valence: the directory $XR_RI_CACHE_DIR, else $HUMMR_RI_CACHE_DIR (as
+    cached_RI_factors), else no cache (XR_EXACT_CACHE=0: no cache either).  The exact path computes the AO four-index
+    integrals (nao^4, e.g. 1.35 GB and ~15 s with the four-index transformation for 114 AOs, ~3 min and 13 GB per copy
+    near 200 AOs) for every get_ints call, and the workflows call get_ints several times per run; after the folding only
+    the blocks of the active orbitals remain (S, T, U, V; MBs), which are what is stored (file exact_fold_<sha1>.npz).
+    returns (the valence fragments, struct(fragments, S, T, U, V), the folded nuclear repulsion matrix) as compute()
+    """
+    import os, hashlib, timeit
+    cache_dir = os.environ.get("XR_RI_CACHE_DIR") or os.environ.get("HUMMR_RI_CACHE_DIR")
+    if not cache_dir or os.environ.get("XR_EXACT_CACHE", "1") == "0":
+        return compute()
+    frag_ids = list(range(len(fragments)))
+    key = hashlib.sha1()
+    for part in ("exact folded integrals v1", str(backend), str(bool(orthonormalize_valence))):
+        key.update(part.encode() + b"\0")
+    for frag in fragments:
+        C = numpy.ascontiguousarray(frag.basis.MOcoeffs, dtype=float)
+        for part in (AO_integrals._add_fragment(frag.atoms), str(frag.basis.AOcode).lower(), str(C.shape),
+                     str(list(frag.basis.core)), str(list(active_orbitals(frag)))):
+            key.update(part.encode() + b"\0")
+        key.update(numpy.round(C, 10).tobytes())
+    key.update(numpy.round(numpy.array([[nuc[m1, m2] for m2 in frag_ids] for m1 in frag_ids], dtype=float), 10).tobytes())
+    path = os.path.join(cache_dir, f"exact_fold_{key.hexdigest()[:20]}.npz")
+    blocks = {"S": [(m1, m2) for m1 in frag_ids for m2 in frag_ids], "T": [(m1, m2) for m1 in frag_ids for m2 in frag_ids],
+              "U": [(m, m1, m2) for m in frag_ids for m1 in frag_ids for m2 in frag_ids],
+              "V": [(m1, m2, m3, m4) for m1 in frag_ids for m2 in frag_ids for m3 in frag_ids for m4 in frag_ids]}
+    name = lambda X, idx: X + "_" + "_".join(str(i) for i in idx)
+    if os.path.exists(path):
+        t0 = timeit.default_timer()
+        data = numpy.load(path)
+        arrays = {X: {idx: data[name(X, idx)] for idx in idxs} for X, idxs in blocks.items()}
+        def array(X, n):
+            return dynamic_array([cached, lambda *idx: arrays[X][tuple(idx)]], ranges=[frag_ids] * n)
+        val_fragments = [valence_fragment(f) for f in fragments]
+        ints = struct(fragments=val_fragments, S=array("S", 2), T=array("T", 2), U=array("U", 3), V=array("V", 4))
+        print(f"exact folded integrals read from {path} in {timeit.default_timer() - t0:.2f} s", flush=True)
+        return val_fragments, ints, numpy.array(data["nuc"])
+    val_fragments, ints, nuc_folded = compute()
+    out = {name(X, idx): numpy.asarray(getattr(ints, X)[idx]) for X, idxs in blocks.items() for idx in idxs}
+    os.makedirs(cache_dir, exist_ok=True)
+    tmp = f"{path}.part.{os.getpid()}.npz"
+    numpy.savez(tmp, nuc=numpy.asarray(nuc_folded), **out)
+    os.replace(tmp, path)
+    print(f"exact folded integrals written to {path} ({sum(a.nbytes for a in out.values()) / 1e6:.1f} MB)", flush=True)
+    return val_fragments, ints, nuc_folded
 
 def cached_RI_factors(geometry, basis, aux_basis, C, max_batch_bytes=5e8):
     """
@@ -417,7 +468,7 @@ def ri_fragment_integrals(fragments, aux_basis, project_core, orthonormalize_val
     def V_sub(idx, lists):
         m1, m2, m3, m4 = idx
         o1, o2, o3, o4 = (orbs(m, l) for m, l in zip(idx, lists))
-        return 0.5 * numpy.einsum("Ppr,Pqs->pqrs", B[:, o1][:, :, o3], B[:, o2][:, :, o4], optimize=True)
+        return 0.5 * oe.contract("Ppr,Pqs->pqrs", B[:, o1][:, :, o3], B[:, o2][:, :, o4], optimize=True)
     def V_block(m1, m2, m3, m4):
         return V_sub((m1, m2, m3, m4), [None] * 4)
     def one_el(X, nidx):
@@ -485,17 +536,27 @@ def get_ints(fragments, project_core=True, timings=None, spin_ints=True, backend
         fragments, FragMO_ints = ri_fragment_integrals(fragments, aux_basis, project_core, orthonormalize_valence, fold_core,
                                                        max_batch_bytes=ri_batch_bytes)
     else:
-        AO_ints     = AO_integrals(fragments, backend=backend)
-        FragMO_ints = fragMO_integrals(AO_ints, [frag.basis.MOcoeffs for frag in fragments], cache=True)     # Cache because multiple calls to each block during biorthogonalization
+        def exact_fragment_integrals():
+            AO_ints     = AO_integrals(fragments, backend=backend)
+            FragMO_ints = fragMO_integrals(AO_ints, [frag.basis.MOcoeffs for frag in fragments], cache=True)     # Cache because multiple calls to each block during biorthogonalization
+            ### project the core out of the valence (and restore the orthonormality within the fragments, see direct_CoreProj)
+            if project_core:
+                Left, Right = direct_CoreProj(fragments, FragMO_ints.S, orthonormalize_valence, orthonormalize_core=fold_core)
+                FragMO_ints_tmp = bra_transformed(Left,  FragMO_ints,     cache=True)
+                FragMO_ints     = ket_transformed(Right, FragMO_ints_tmp, cache=True)
+            return FragMO_ints
+        if fold_core:
+            # (the folded integrals of the active orbitals are small: read from / written to the disk cache, see
+            #  cached_folded_exact; the exact AO four-index integrals are then not computed at all)
+            fragments, FragMO_ints, nuc = cached_folded_exact(
+                fragments, backend, orthonormalize_valence, nuc,
+                lambda: fold_frozen_core(fragments, exact_fragment_integrals(), nuc))
+        else:
+            FragMO_ints = exact_fragment_integrals()
 
-        ### project the core out of the valence (and restore the orthonormality within the fragments, see direct_CoreProj)
-        if project_core:
-            Left, Right = direct_CoreProj(fragments, FragMO_ints.S, orthonormalize_valence, orthonormalize_core=fold_core)
-            FragMO_ints_tmp = bra_transformed(Left,  FragMO_ints,     cache=True)
-            FragMO_ints     = ket_transformed(Right, FragMO_ints_tmp, cache=True)
-
-    ### fold the (orthonormalized) core into the one-electron operator, keep the active orbitals only
-    if fold_core:
+    ### fold the (orthonormalized) core into the one-electron operator, keep the active orbitals only (RI; the exact
+    ### integrals are folded above)
+    if fold_core and integrals == "ri":
         fragments, FragMO_ints, nuc = fold_frozen_core(fragments, FragMO_ints, nuc)
 
     ### restrict the inter-fragment overlap to the leading orbital pairs

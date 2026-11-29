@@ -24,6 +24,7 @@ import time
 import sys
 import pickle
 import numpy
+import opt_einsum as oe
 #import torch
 import tensorly
 from tensorly import plugins as tensorly_plugins
@@ -160,7 +161,7 @@ global_timings.start()
 
 #print("U @ ca ", raw(bior_ints.U[0,0,0]("p", "q") @ BeN[0].rho["ca"][(0,0)][(1,1,0,1)][0,0,:,:]("p", "q")))
 #print("T @ ca ", raw(bior_ints.T[0,0]("p", "q") @ BeN[0].rho["ca"][(0,0)][(1,1,0,1)][0,0,:,:]("p", "q")))
-#print("V(prrs) @ ca ", numpy.einsum("prrq,pq->", eri_final_hummr, raw(BeN[0].rho["ca"][(0,0)][0,0,:,:])))
+#print("V(prrs) @ ca ", oe.contract("prrq,pq->", eri_final_hummr, raw(BeN[0].rho["ca"][(0,0)][0,0,:,:]))[()])
 #print("norm ca 00 ", numpy.linalg.norm(raw(Be.rho["ca"][(0,0)][0,0,:,:])))
 #print("V @ ccaa ", raw(bior_ints.V[0,0,0,0]("p", "q", "r", "s") @ BeN[0].rho["ccaa"][(0,0)][(1,1,0,2)][0,0,:,:,:,:]("p", "q", "s", "r")))
 #print("V @ ccaa ", -1. * raw(bior_ints.V[0,0,0,0]("p", "q", "r", "s") @ BeN[0].rho["ccaa"][(0,0)][(1,1,0,2)][0,0,:,:,:,:]("p", "q", "r", "s")))
@@ -207,11 +208,11 @@ global_timings.start()
 #ccaa_anion_quartet   = raw(BeN[0].rho["ccaa"][(-1,-1)][(4,4,0,2)][0,0,:,:,:,:])
 
 # Print exact scalar traces using einsum
-#print("trace ccaa neutral singlet:", numpy.einsum('ijij', ccaa_neutral_singlet))
-#print("trace ccaa neutral triplet:", numpy.einsum('ijij', ccaa_neutral_triplet))
-#print("trace ccaa cation doublet :", numpy.einsum('ijij', ccaa_cation_doublet))
-#print("trace ccaa anion doublet  :", numpy.einsum('ijij', ccaa_anion_doublet))
-#print("trace ccaa anion quartet  :", numpy.einsum('ijij', ccaa_anion_quartet))
+#print("trace ccaa neutral singlet:", oe.contract('ijij', ccaa_neutral_singlet))
+#print("trace ccaa neutral triplet:", oe.contract('ijij', ccaa_neutral_triplet))
+#print("trace ccaa cation doublet :", oe.contract('ijij', ccaa_cation_doublet))
+#print("trace ccaa anion doublet  :", oe.contract('ijij', ccaa_anion_doublet))
+#print("trace ccaa anion quartet  :", oe.contract('ijij', ccaa_anion_quartet))
 
 #print(raw(BeN[0].rho["ccaa"][(1,1)][(2,2,0,2)][0,0,:2,:2,:2,:2]))
 
@@ -385,8 +386,8 @@ full = numpy.zeros((3 * nn, 3 * nn, 3 * nn, 3 * nn))
 for chg0 in chgs:
     for chg1 in chgs:
         full[d_slices[0][chg0], d_slices[1][chg1], d_slices[0][chg0], d_slices[1][chg1]] +=\
-            numpy.einsum("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], numpy.eye(nn)) +\
-            numpy.einsum("ij,kl->ikjl", numpy.eye(nn), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+            oe.contract("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], numpy.eye(nn)) +\
+            oe.contract("ij,kl->ikjl", numpy.eye(nn), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
 full = full.reshape(9 * nn * nn, 9 * nn * nn)
 #print(full)
 full_eigvals_raw, full_eigvec_l_unsorted, full_eigvec_r_unsorted = sp.linalg.eig(full, left=True, right=True)

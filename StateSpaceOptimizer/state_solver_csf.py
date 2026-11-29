@@ -824,6 +824,15 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     X = np.zeros((n, 1))
                 U, sv, _ = sp.linalg.svd(X, full_matrices=False, lapack_driver="gesdd")
                 eigvals, eigvecs = np.concatenate([sv ** 2, np.zeros(max(0, n - len(sv)))]), U
+                # (the zero columns are dropped: U can have fewer columns than the states kept with a
+                #  dens_filter_thresh <= 0; completed by orthonormal zero-weight vectors up to the largest
+                #  max_states_per_sector + 1 as the eigh route, as the SVD with the zero columns did)
+                k = min(n, max_states_per_sector + 1)
+                if U.shape[1] < k:
+                    R = np.random.default_rng(0).standard_normal((n, k - U.shape[1]))
+                    for _ in range(2):
+                        R -= U @ (U.T @ R)
+                    eigvecs = np.hstack([U, np.linalg.qr(R)[0]])
                 route = f"svd {n} x {X.shape[1]}" + (f", {n_recompress[0]} recompressions so far" if n_recompress[0] else "")
             elif COMPRESS_DENSE:
                 eigvals, eigvecs = sp.linalg.eigh(rhos.pop(sec))

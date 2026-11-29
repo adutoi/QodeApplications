@@ -37,6 +37,7 @@ from hummr_dens.space_selection import selected_csf_indices, project_states, sel
 import os
 import time
 import numpy as np
+import opt_einsum as oe
 import tensorly as tl
 
 from hummr_dens import fast_np
@@ -640,7 +641,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                          for mult, vecs in by_mult.items() if len(vecs)} for frag in range(n_frag)]
         for frag in range(n_frag):
             for (chg, mult), parts in sorted(split_states[frag].items()):
-                w = {path: np.einsum("ij,ij->i", chi, chi) for path, (_, chi) in parts.items()}
+                w = {path: oe.contract("ij,ij->i", chi, chi) for path, (_, chi) in parts.items()}
                 total = sum(w.values())
                 vacant = [path for path in w if all(occ == 0 for _, occ, _ in path)][0]
                 i = int(np.argmin(w[vacant]))                       # the state with the largest weight on the strong orbitals

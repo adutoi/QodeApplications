@@ -33,6 +33,7 @@ diagram itself contracts it with B's piece.
 import itertools
 import os
 import numpy as np
+import opt_einsum as oe
 
 from qode.util import struct, timer
 from qode.math.tensornet import raw
@@ -232,7 +233,7 @@ class EmbeddedHamiltonian:
                                     if m_a == 1:    # fragment a only enters by its overlap <p|x>
                                         self._add_overlap(phase * prefactor * res, trans)
                                         continue
-                                    value = np.einsum("ij,kl->ikjl", res, np.asarray(Xk.overlap[1]))
+                                    value = oe.contract("ij,kl->ikjl", res, np.asarray(Xk.overlap[1]))
                                 else:
                                     value = diagram.contraction(Xk)
                                 if value is None or (isinstance(value, list) and len(value) == 0):

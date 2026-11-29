@@ -17,6 +17,7 @@
 #
 import time
 import numpy
+import opt_einsum as oe
 import scipy
 import itertools
 import qode
@@ -328,7 +329,7 @@ def _masked_two_fragment_block(monomer_Hamiltonians, coupling, sel, dims, row_ch
 def root_weights(ref, vecs):
     """the weights |ref^H x|^2 / (|ref|^2 |x|^2) of the reference vector ref in the columns x of vecs"""
     ref = numpy.asarray(ref).ravel()
-    return numpy.abs(numpy.conj(ref) @ vecs) ** 2 / (numpy.vdot(ref, ref).real * numpy.einsum("ij,ij->j", numpy.conj(vecs), vecs).real)
+    return numpy.abs(numpy.conj(ref) @ vecs) ** 2 / (numpy.vdot(ref, ref).real * oe.contract("ij,ij->j", numpy.conj(vecs), vecs).real)
 
 
 def fci(H, out, timings, target_state=0, get_left_and_right=False, dense_cutoff=1000, basis_mask=None, ref_vecs=None,

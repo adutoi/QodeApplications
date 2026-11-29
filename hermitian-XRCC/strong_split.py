@@ -258,6 +258,10 @@ class WeakBasis(object):
         for (chg, mult), chis in stacks.items():
             A = np.vstack(chis)
             _, sv, Vt = np.linalg.svd(A, full_matrices=False)
+            # (the CSFs on which all parts vanish, e.g. those with a strong orbital occupied: exactly zero in W, as
+            #  in exact arithmetic; the SVD leaves ~1e-17 there, which hides the exact zeros from hummr's orbital
+            #  masks and zero-block skips, 7_triplet b-cut K1: no mask on fragment A)
+            Vt[:, ~np.any(A != 0, axis=0)] = 0.0
             self.spectra[chg, mult] = sv
             keep = sv > rtol * sv[0] if len(sv) and sv[0] > 0 else np.zeros(len(sv), dtype=bool)
             if keep.any():

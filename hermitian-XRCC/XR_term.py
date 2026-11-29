@@ -18,6 +18,7 @@
 
 import heap
 import numpy
+import opt_einsum as oe
 import state_window
 import precontract as _precontract
 import os as _os
@@ -208,7 +209,7 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                                 if x not in frags:
                                     operands.append(numpy.asarray(state_window.overlap(rho[m[x]], chg_x, mult_x)))
                                     subscripts.append(bra_l[x] + ket_l[x])
-                            block += numpy.einsum(",".join(subscripts) + "->" + "".join(bra_l + ket_l), *operands)
+                            block += oe.contract(",".join(subscripts) + "->" + "".join(bra_l + ket_l), *operands)
                             if DIAGRAM_PROFILE is not None:
                                 DIAGRAM_PROFILE[diagram][2] += _time.perf_counter() - _t1
                             continue

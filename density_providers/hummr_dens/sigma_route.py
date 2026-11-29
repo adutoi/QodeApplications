@@ -50,6 +50,7 @@ import os
 import time
 
 import numpy as np
+import opt_einsum as oe
 
 from hummr_dens import recouple as rc
 
@@ -86,7 +87,11 @@ OPEN3_MIN_OPS = int(os.environ.get("XR_SIGMA_OPEN3_MIN_OPS", 5))       # (the 4-
 OPEN3_ORDER = os.environ.get("XR_SIGMA_OPEN3_ORDER", "left")
 # the open contractions of the V group: "trial" (hummr's general mode for one trial state, the free indices as its
 # outputs; anthracene 267 s vs 392 s), "diag" (one call per free index, all trial states) or "general" (all at once)
-OPEN3_MODE = os.environ.get("XR_SIGMA_OPEN3_MODE", "trial")
+# the sigma vectors of the V group per chunk of trial states: "batch" (default) one open contraction in hummr's batched
+# diagonal mode (W's free axis e as columns shared by all trial states; builds without it: "trial"), "trial" one call per
+# trial state (the former default), "diag" one call per column e, "block" one call with a block-diagonal T
+OPEN3_MODE = os.environ.get("XR_SIGMA_OPEN3_MODE", "batch")
+_BATCHED_OK = [True]
 J_ENGINES = int(os.environ.get("XR_SIGMA_J_ENGINES", 8))
 J_CACHE_BYTES = _env_bytes("XR_SIGMA_J_CACHE_BYTES") or 1e9           # density cache of each J engine
 # XR_SIGMA_DROP_OPEN=1: the engines of the open contractions of _v_vectors dropped after each call (the bra states are
@@ -97,8 +102,56 @@ SIGMA_DROP_OPEN = os.environ.get("XR_SIGMA_DROP_OPEN", "0") == "1"
 TYPES = {"ccaaa": ((0, 1), 0, "a"), "ccaaaa": ((0, 2), 0, "aa"), "cccaaa": ((1, 1), 0, "ca")}
 
 BY_TYPE = {}     # (name, number of free slots) -> [calls, s]
+
+# Chunks of the open contractions by measured bytes (as EmbeddedHamiltonian._open): hummr's engine of an open
+# contraction holds a transient proportional to the number of trial vectors (its sparse sides), which the a priori
+# estimates of the callers (8 n^2 dim per vector and the like) can miss by far.  The first call per (engine, kind)
+# runs a probe chunk of OPEN_PROBE vectors and reads hummr's last_open_info (engine bytes, trial vectors); the chunks
+# then follow the larger of the estimate and the measured bytes per vector (an older hummr without it: the estimate).
+# XR_SIGMA_MEASURED=0: the estimates only.  All-zero trial vectors are left out (zero columns; XR_SIGMA_DROP_ZERO=0:
+# kept).
+OPEN_MEASURED = os.environ.get("XR_SIGMA_MEASURED", "1") != "0"
+OPEN_DROP_ZERO = os.environ.get("XR_SIGMA_DROP_ZERO", "1") != "0"
+OPEN_PROBE = 2
+_OPEN_PER_VEC = {}    # (id(engine), kind) -> measured bytes per trial vector
+
+
+def _measured_per_vec(engine):
+    """engine bytes per trial vector of hummr's last open contraction (None without last_open_info)"""
+    info = getattr(engine, "last_open_info", None)
+    if not OPEN_MEASURED or info is None:
+        return None
+    v = info()
+    if len(v) < 2 or v[1] <= 0:
+        return None
+    return float(v[0]) / float(v[1])
+
+
+def open_chunks(engine, kind, n, budget, estimate_per_vec):
+    """generator of the chunk sizes over n trial vectors within budget bytes: per vector the larger of the estimate
+    and the bytes hummr measured for this (engine, kind); without a measurement the first chunk is a probe of
+    OPEN_PROBE vectors, measured after it (the caller runs its contraction between the steps)"""
+    key = (id(engine), kind)
+    done = 0
+    while done < n:
+        per = max(estimate_per_vec, _OPEN_PER_VEC.get(key, 0.0), 1.0)
+        probe = OPEN_MEASURED and key not in _OPEN_PER_VEC and hasattr(engine, "last_open_info")
+        size = min(n - done, OPEN_PROBE if probe else max(1, int(budget // per)))
+        yield done, done + size
+        if probe:
+            m = _measured_per_vec(engine)
+            if m is not None:
+                _OPEN_PER_VEC[key] = m
+        done += size
+
+
+def nonzero_vectors(vectors):
+    """the indices of the vectors that are not all zero (all of them with XR_SIGMA_DROP_ZERO=0)"""
+    if not OPEN_DROP_ZERO:
+        return list(range(len(vectors)))
+    return [i for i, v in enumerate(vectors) if np.any(v)]
 STATS = {"calls": 0, "s_open": 0.0, "s_dens": 0.0, "s_comm": 0.0, "s_setup": 0.0, "n_open": 0, "n_open3": 0,
-         "s_open3": 0.0}
+         "s_open3": 0.0, "v_sets": 0, "v_trials": 0, "v_cols": 0, "v_dim": 0}
 
 
 def _remove(cfgs):
@@ -320,14 +373,20 @@ class SigmaRoute:
         #  the 0.9 M CSF sectors, peaked at 87 GB instead of ~60 GB; with the shared op lists (hummr) one state per
         #  call costs little)
         per_vec = 8.0 * n * n * dim * 2
-        chunk = max(1, int(self._open_chunk // per_vec))
         t0 = time.time()
-        vs = []
         chg, mult = bra_sector
-        for i0 in range(0, len(b_ext), chunk):
-            sig = np.asarray(eng._engine.contract_density_open(2, 2, 2, chg, mult, chg, mult, b_ext[i0:i0 + chunk], False,
+        nz = nonzero_vectors(b_ext)
+        vs = [None] * len(b_ext)
+        nzs = set(nz)
+        for i in range(len(b_ext)):
+            if i not in nzs:
+                vs[i] = np.zeros(dim)
+        trial = [b_ext[i] for i in nz]
+        for i0, i1 in open_chunks(eng._engine, ("v", kind, bra_sector, n), len(trial), self._open_chunk, per_vec):
+            sig = np.asarray(eng._engine.contract_density_open(2, 2, 2, chg, mult, chg, mult, trial[i0:i1], False,
                                                                0, [0, 0, 0, 0], True, W))
-            vs.extend(np.ascontiguousarray(sig[:, j]) for j in range(sig.shape[1]))
+            for j in range(sig.shape[1]):
+                vs[nz[i0 + j]] = np.ascontiguousarray(sig[:, j])
             STATS["n_open"] += 1
         if SIGMA_DROP_OPEN and hasattr(eng._engine, "drop_open_engines"):
             eng._engine.drop_open_engines()
@@ -361,7 +420,7 @@ class SigmaRoute:
             # - sum_pqs U^X_pqs D_qpsY,  U^X_pqs = W_pqXs + W_qpsX on the axes (q, p, s, X)
             t0 = time.time()
             k3 = k2s[2]
-            T4 = np.ascontiguousarray(np.einsum("pqxs->qpsx", W) + W)
+            T4 = np.ascontiguousarray(oe.contract("pqxs->qpsx", W) + W)
             ch = (channel[0], channel[1], channel[2], 1, ((0, k3), (0, k3)))
             # (one channel of that density has n_b n_k n^4 elements, not bounded by the budget otherwise: the provider's
             #  LRU cache keeps at least one entry; Be2 cc-pVTZ 3.0 A K2, weak sectors of 58 states: 19 GB per channel,
@@ -586,7 +645,7 @@ class SigmaRoute:
                 lab[y] = lab[x]
             sub = ("BK" + "".join(lab[s] for s in slr) + "," + "".join(lab[s] for s in vs) + "e->BK"
                    + "".join(lab[s] for s in xs) + "e")
-            result += F * np.einsum(sub, d[chk], W, optimize=True)
+            result += F * oe.contract(sub, d[chk], W, optimize=True)
         STATS["s_comm"] += time.time() - t0
         STATS["n_open3"] += 1
         STATS["s_open3"] += time.time() - t_all
@@ -620,19 +679,32 @@ class SigmaRoute:
         (s1, s2, open_bra) = args
         t0 = time.time()
         out = np.empty((maps[J][2], m, n))
-        if OPEN3_MODE == "trial":
+        mode = OPEN3_MODE
+        if mode == "batch" and _BATCHED_OK[0]:
+            try:
+                sig = eng._engine.contract_density_open(ncV, naV, 0, s1[0], s1[1], s2[0], s2[1], tr, open_bra, rV, pflat,
+                                                        True, np.ascontiguousarray(Wt))
+                out[:] = np.asarray(sig).reshape(out.shape)
+                STATS["n_open"] += 1
+            except ValueError as err:
+                _BATCHED_OK[0] = False      # (hummr build without the batched mode)
+                print(f"sigma route: no batched open contractions ({err}), one per trial state", flush=True)
+                mode = "trial"
+        elif mode == "batch":
+            mode = "trial"
+        if mode == "trial":
             for i in range(m):
                 sig = eng._engine.contract_density_open(ncV, naV, 0, s1[0], s1[1], s2[0], s2[1], [tr[i]], open_bra, rV,
                                                         pflat, False, np.ascontiguousarray(Wt[..., None]))
                 out[:, i, :] = np.asarray(sig)
                 STATS["n_open"] += 1
-        elif OPEN3_MODE == "diag":
+        elif mode == "diag":
             for e in range(n):
                 sig = eng._engine.contract_density_open(ncV, naV, 0, s1[0], s1[1], s2[0], s2[1], tr, open_bra, rV, pflat,
                                                         True, np.ascontiguousarray(Wt[..., e]))
                 out[:, :, e] = np.asarray(sig)
                 STATS["n_open"] += 1
-        else:
+        elif mode == "block":
             T = np.zeros(Wt.shape[:-1] + (m * n, m))
             for i in range(m):
                 T[..., i * n:(i + 1) * n, i] = Wt
@@ -641,6 +713,7 @@ class SigmaRoute:
             out[:] = np.asarray(sig).reshape(out.shape)
             STATS["n_open"] += 1
         STATS["s_open"] += time.time() - t0
+        STATS["v_sets"] += 1; STATS["v_trials"] += m; STATS["v_cols"] += n; STATS["v_dim"] += out.shape[0]
         out = out.reshape(out.shape[0], m * n)
         if cache and out.nbytes <= self._v_cache:
             while self._v3 and self._v_bytes + self._v3_bytes + out.nbytes > self._v_cache:
@@ -662,13 +735,18 @@ class SigmaRoute:
         other = self._embed_in(maps, other_sector, other_states)
         dim_J = maps[J][2]
         n_t = len(trial_states)
-        chunk = max(1, min(n_t, int(self._open_chunk // (8.0 * dim_J * n * 3))))
+        est = 8.0 * dim_J * n * 3
+        # (the open engine holds the trial vectors' sparse sides on top of V and the densities: chunks by measured
+        #  bytes, see open_chunks; one chunk over all trial states keeps its V in the cache as before)
+        single = OPEN_MEASURED and (id(eng._engine), ("v3", repr(XV), J, n)) in _OPEN_PER_VEC and \
+            n_t * max(est, _OPEN_PER_VEC[id(eng._engine), ("v3", repr(XV), J, n)]) <= self._open_chunk
+        if not OPEN_MEASURED or not hasattr(eng._engine, "last_open_info"):
+            single = n_t * est <= self._open_chunk
         out = {}
-        for i0 in range(0, n_t, chunk):
-            i1 = min(n_t, i0 + chunk)
+        for i0, i1 in open_chunks(eng._engine, ("v3", repr(XV), J, n), n_t, self._open_chunk, est):
             m = i1 - i0
             V = self._v_open(eng, maps, vgroup, J, XV, W, vs, trial_sector, trial_states, i0, i1,
-                             vkey + (trial_sector, id(trial_states), i0, i1), chunk >= n_t)
+                             vkey + (trial_sector, id(trial_states), i0, i1), single and m == n_t)
             v = [V[:, j] for j in range(V.shape[1])]
             t0 = time.time()
             if vgroup == 1:
@@ -705,15 +783,17 @@ class SigmaRoute:
         if key not in self._v:
             n = W.shape[0]
             dim = len(bra_vecs[0])
-            chunk = max(1, int(self._open_chunk // (8.0 * n * n * dim * 2)))
-            vs = []
-            for i0 in range(0, len(bra_vecs), chunk):
-                sig = np.asarray(self.p.fragment._engine.contract_density_open(
-                    2, 2, 2, sector[0], sector[1], sector[0], sector[1], list(bra_vecs[i0:i0 + chunk]), False, 0,
+            engine = self.p.fragment._engine
+            nz = nonzero_vectors(bra_vecs)
+            Vfull = np.zeros((dim, len(bra_vecs)))
+            trial = [bra_vecs[i] for i in nz]
+            for i0, i1 in open_chunks(engine, ("own", sector, n), len(trial), self._open_chunk, 8.0 * n * n * dim * 2):
+                sig = np.asarray(engine.contract_density_open(
+                    2, 2, 2, sector[0], sector[1], sector[0], sector[1], list(trial[i0:i1]), False, 0,
                     [0, 0, 0, 0], True, W))
-                vs.append(sig)
+                Vfull[:, nz[i0:i1]] = sig
                 STATS["n_open"] += 1
-            self._keep_v(key, np.concatenate(vs, axis=1))    # (CSF, bra; before: not counted)
+            self._keep_v(key, Vfull)    # (CSF, bra; before: not counted)
         V = self._v[key]
         result = V.T @ np.stack([np.asarray(k) for k in ket_vecs], axis=1)
         STATS["s_open"] += time.time() - t0
@@ -725,6 +805,11 @@ def print_stats():
         print("sigma route: {calls} calls ({n_open3} with V on three slots, {s_open3:.1f} s), {n_open} open contractions "
               "{s_open:.1f} s, densities {s_dens:.1f} s, commutator/contraction terms {s_comm:.1f} s, setup {s_setup:.1f} s"
               .format(**STATS), flush=True)
+        if STATS["v_sets"]:
+            k = STATS["v_sets"]
+            print(f"sigma route: {k} V-group sigma sets ({OPEN3_MODE if _BATCHED_OK[0] else 'trial'} mode), on average "
+                  f"{STATS['v_trials'] / k:.1f} trial states x {STATS['v_cols'] / k:.1f} columns, {STATS['v_dim'] / k:.0f} CSFs",
+                  flush=True)
         for key, (n, t) in sorted(BY_TYPE.items(), key=lambda kv: -kv[1][1]):
             print(f"  sigma route (open index) {key[0]} with {key[1]} free slots, V group {'left' if key[2] == 1 else 'right'}:"
                   f" {n} calls {t:.1f} s", flush=True)

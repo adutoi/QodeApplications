@@ -34,6 +34,7 @@ from qode.util import timer, sort_eigen
 from state_screening import state_screening, orthogonalize
 
 import numpy as np
+import opt_einsum as oe
 import pickle
 #import scipy as sp
 
@@ -219,8 +220,8 @@ def run_xr(displacement, max_iter, xr_order_final, xr_order_solver=0, dens_filte
     for chg0 in monomer_charges[0]:
         for chg1 in monomer_charges[1]:
             full[d_slices[0][chg0], d_slices[1][chg1], d_slices[0][chg0], d_slices[1][chg1]] +=\
-                np.einsum("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
-                np.einsum("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
+                oe.contract("ij,kl->ikjl", H1[0][d_slices[0][chg0], d_slices[0][chg0]], np.eye(state_dict[1][chg1])) +\
+                oe.contract("ij,kl->ikjl", np.eye(state_dict[0][chg0]), H1[1][d_slices[1][chg1], d_slices[1][chg1]])
 
     full = full.reshape(n_states[0] * n_states[1],
                         n_states[0] * n_states[1])

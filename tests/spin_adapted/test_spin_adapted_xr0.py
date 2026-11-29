@@ -29,6 +29,7 @@
 
 import os, sys, itertools, functools
 import numpy as np
+import opt_einsum as oe
 import pytest
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -457,7 +458,7 @@ def compare_rectangular_densities(dens_builder, frag_name, states, n_elec_ref):
         for cp, chans in square[name].items():
             for ch, sq in chans.items():
                 C = np.array(states[cp[0]][ch[0]])          # states x CSFs of the bra sector
-                expected = np.einsum("kp,kj...->pj...", C, raw(sq))
+                expected = oe.contract("kp,kj...->pj...", C, raw(sq))
                 r = rect.get(name, {}).get(cp, {}).get(ch)
                 if r is None:
                     bad.append((name, cp, ch, "missing"))
@@ -767,7 +768,7 @@ def test_xr2_exact_for_two_electrons():
     X = np.linalg.inv(L)
     a8 = [x.toarray() for x in jordan_wigner(8)]
     c8 = [x.T for x in a8]
-    Ho = second_quantized_H(X @ h @ X, np.einsum("pqrs,pa,qb,rc,sd->abcd", W, X, X, X, X), 4, a8, c8)
+    Ho = second_quantized_H(X @ h @ X, oe.contract("pqrs,pa,qb,rc,sd->abcd", W, X, X, X, X), 4, a8, c8)
     sm = np.kron(L, np.eye(2))
     c_chi = [sum(sm[j, i] * c8[j] for j in range(8)) for i in range(8)]
     M = np.zeros((256, 256))
@@ -825,7 +826,7 @@ def _closed_shell_energy(s, h, G, occ, frozen=()):
     w, v = np.linalg.eigh(s[np.ix_(rest, rest)])
     X = np.eye(n)
     X[np.ix_(rest, rest)] = (v / np.sqrt(w)) @ v.T
-    h, G = X.T @ h @ X, np.einsum("pqrs,pa,qb,rc,sd->abcd", G, X, X, X, X, optimize=True)
+    h, G = X.T @ h @ X, oe.contract("pqrs,pa,qb,rc,sd->abcd", G, X, X, X, X, optimize=True)
     o = list(frozen) + list(occ)
     return sum(2 * h[i, i] for i in o) + sum(2 * G[i, j, i, j] - G[i, j, j, i] for i in o for j in o)
 

@@ -45,6 +45,7 @@ from hummr_dens.space_selection import selected_csf_indices, project_states, sel
 
 import os
 import numpy as np
+import opt_einsum as oe
 import tensorly as tl
 
 from hummr_dens import fast_np
@@ -73,13 +74,18 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
            bridge_weak_rtol=1e-4, bridge_sigma_thresh=0.9, bridge_v_thresh=1e-4, bridge_projected=True, bridge_root_following=True, bridge_diagnostics=True, root_following=True, state_variation=True, bridge_kernel_memo_gb=None, kernel_memo_gb=0.0, bridge_mixed_memo_gb=None, bridge_mixed_open_gb=None, bridge_mixed_held_gb=None, workers=None, worker_threads=None, hummr_chain_local_max=None, transform_chunks=False, state_chunks=False, target_weights=None, eval_states=None,
            pair_export=None, overlap_only=False,
            fold_core=True, integrals="ri", aux_basis="hummr", monomer=None, frag_name="acene", sectors=None,
-           fragments=None, ri_cache_dir="ri_cache", density_spill_dir="dens_spill"):
+           fragments=None, ri_cache_dir="ri_cache", density_spill_dir="dens_spill", density_spill_gb=None, selection_from=None,
+           selection_from_mode="use", selection_from_min_overlap=0.9):
     """
     density_spill_dir:     scratch directory for the explicit densities dropped from the in-memory caches of the
                            streamed providers (hummr_dens.streamed SPILL_DIR): read back instead of rebuilt by hummr
                            (the bridge's weak terms need them once per weak spin and term class); the files are
-                           removed with their providers; None or False: rebuilt; XR_DENSITY_SPILL_DIR overrides it,
-                           XR_DENSITY_SPILL_GB limits it (default 200)
+                           removed with their providers; None or False: rebuilt; XR_DENSITY_SPILL_DIR overrides it.
+                           The kernel memo of the bridge spills its dropped entries there as well
+    density_spill_gb:      the size limit of that spill: GB (None: 100, or XR_DENSITY_SPILL_GB, which overrides it) or
+                           "auto" (90 % of the free space of the directory); a number is limited to 90 % of the free
+                           space as well, and every write leaves 5 % of it free (hummr_dens.streamed SPILL_LIMIT).
+                           Files left by killed runs (dead processes) are removed when the spill is first used
     ri_cache_dir:          the disk cache of the RI integrals (default "ri_cache" in the working directory; a shared
                            directory reuses them across calculations; None or False: no cache).  hummr's RI
                            decomposition b^P_munu of every fragment input (the XR fragment engines, the HCI selection
@@ -326,13 +332,29 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     selected_spaces_dir:   if given (and selected_cfgs is None), the selected CI spaces are read from the CFG files of a
                            previous selection in this directory (union_c<chg>_m<mult>.cfgs, see selection_dir) instead
                            of running the selections (hci_epsilon is then not used), e.g. to reuse them for the other
-                           geometries of a scan
+                           geometries of a scan (as they are, without any check of the orbitals; see selection_from)
+    selection_from:        (with hci_epsilon) the selection directory of another, slightly distorted molecule (a
+                           selection_dir of an earlier run; different fragments: a list per fragment, None entries
+                           select as usual): its spaces are mapped onto the active orbitals of this run by their overlap
+                           C_other^T S_AO C (the AO overlap at this geometry; hummr_dens.space_selection.
+                           spaces_from_other) and the CFGs relabelled; if an orbital has no partner with |overlap| >=
+                           selection_from_min_overlap (orbitals that mix under the distortion, other active space) or
+                           the directory lacks the orbitals (selections before 2026-11-27), the spaces are selected as
+                           usual.  Needs the same atoms (order, frame), basis and active space.  Sectors missing in it are
+                           selected as usual.
+    selection_from_mode:   "use" (default): the mapped spaces are taken as they are (no selection runs); "seed": the
+                           selection of this molecule starts from them (a superset of the mapped space)
+    selection_from_min_overlap: see selection_from
     selection_seed:        (different fragments with hci_epsilon) "auto": if both fragments are the same molecule (the same
                            elements in the same order, e.g. two crystal sites), the selection of the second one starts
                            every sector from the union of the first (space_selection.select_spaces seed_spaces), which
                            saves most of its selection iterations and gives a space at least as good; False: independent
-    selection_seed_sectors: True: a sector without a seed starts from the sectors of the same electron count selected
-                           before (select_spaces seed_sectors, off by default: hummr keeps seed CFGs, the space grows)
+    selection_seed_sectors: (default False) the first selection run of every sector starts from the CFGs of the sectors
+                           selected before it (same electron count directly, +-1 electron by single removals /
+                           additions; select_spaces seed_sectors).  NOTE: this gives significantly bigger selected
+                           spaces (the seeds are kept and the ionized / attached CFGs are many; ions 2.6 - 3.4x the CSFs
+                           at eps 1e-3), and correspondingly more expensive densities and XR terms; a seeded sector need
+                           not contain the CFGs of its own selection either
     states_in:             if given, file (written with states_out) with the fragment states to start from instead of the
                            n_init_states hummr roots, mapped onto the current CSF space via the CFGs (state_solver_csf.
                            load_states; sectors without states get the hummr roots), e.g. the optimized states of a
@@ -409,6 +431,9 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     streamed_module.TRANSFORM_CHUNKS = transform_chunks
     if os.environ.get("XR_DENSITY_SPILL_DIR") is None:
         streamed_module.set_density_spill(density_spill_dir or None)
+    if os.environ.get("XR_DENSITY_SPILL_GB") is None:
+        streamed_module.set_density_spill(streamed_module.SPILL_DIR,
+                                          streamed_module.SPILL_DEFAULT_GB if density_spill_gb is None else density_spill_gb)
     import state_window
     state_window.configure(state_chunks)
     memo_env = os.environ.get("XR_KERNEL_MEMO_GB")
@@ -568,6 +593,13 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                   {chg: {mult: len(cfgs) for mult, cfgs in by_mult.items()} for chg, by_mult in sel_cfgs[f].items()})
     if hci_epsilon is True:
         hci_epsilon = HCI_EPSILON_HUMMR
+    if selection_from is not None and hci_epsilon is None:
+        raise ValueError("selection_from needs hci_epsilon (the sectors it does not cover are selected)")
+    if selection_from_mode not in ("use", "seed"):
+        raise ValueError(f"selection_from_mode {selection_from_mode!r} (use or seed)")
+    if hetero and isinstance(selection_from, (str, os.PathLike)):
+        raise ValueError("selection_from for different fragments: a list with one directory (or None) per fragment")
+    sel_from = per_frag(selection_from)
     for f in uniq:
         if sel_cfgs[f] is None and hci_epsilon is not None:
             # identical fragments: the unique fragment (in the frame of its hummr input) occurs at z = 0 and at
@@ -587,11 +619,22 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                     and [a[0] for a in frag_atoms[0]] == [a[0] for a in frag_atoms[1]]):
                 seed_spaces = sel_cfgs[0]
                 print(f"selection of {frag_names[1]} seeded with the selected spaces of {frag_names[0]} (same molecule)")
+            given = None
+            if sel_from[f] is not None:
+                # the spaces of a similar molecule, mapped onto the active orbitals of this one
+                from hummr_dens.space_selection import spaces_from_other
+                from qode.atoms.integrals.external_engines.pybind_lible_ints import pli, lible_basis_name
+                S_ao = np.asarray(pli.overlap_and_kinetic([(s, float(r[0]), float(r[1]), float(r[2]), False)
+                                                           for s, r in frag_atoms[f]], lible_basis_name(basis))[0])
+                given, report = spaces_from_other(sel_from[f], frag_inputs[f], S_ao, frag_sectors[f],
+                                                  min_overlap=selection_from_min_overlap)
+                print(f"selection of {frag_names[f]} from {sel_from[f]}: {report}"
+                      + ("" if given is not None else ": selected as usual"), flush=True)
             sel_cfgs[f] = select_spaces(frag_inputs[f], frag_sectors[f], n_roots, hci_epsilon, environments,
-                                        seed_spaces=seed_spaces, seed_sectors=selection_seed_sectors,
-                                        field_strength=field_strength, scratch_dir=scratch, include_fields=True,
+                                        seed_spaces=seed_spaces, field_strength=field_strength, scratch_dir=scratch, include_fields=True,
                                         field_axes=os.environ.get("XR_FIELD_AXES", "xyz"),
-                                        field_signs=tuple(+1 if c == "+" else -1 for c in os.environ.get("XR_FIELD_SIGNS", "+-")))
+                                        field_signs=tuple(+1 if c == "+" else -1 for c in os.environ.get("XR_FIELD_SIGNS", "+-")),
+                                        seed_sectors=selection_seed_sectors, given_cfgs=given, given_mode=selection_from_mode)
             print(f"selected CFGs per sector of {frag_names[f]}:",
                   {chg: {mult: len(cfgs) for mult, cfgs in by_mult.items()} for chg, by_mult in sel_cfgs[f].items()})
     if not hetero:
@@ -873,7 +916,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                          for mult, vecs in by_mult.items() if len(vecs)} for frag in range(n_frag)]
         for frag in range(n_frag):
             for (chg, mult), parts in sorted(split_states[frag].items()):
-                w = {path: np.einsum("ij,ij->i", chi, chi) for path, (_, chi) in parts.items()}
+                w = {path: oe.contract("ij,ij->i", chi, chi) for path, (_, chi) in parts.items()}
                 total = sum(w.values())
                 vacant = [path for path in w if all(occ == 0 for _, occ, _ in path)]
                 i = int(np.argmin(w[vacant[0]])) if vacant else 0   # the state with the largest weight on the strong orbitals
@@ -1018,18 +1061,20 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             from bridge_assembly import bridge_energies
             roots_b = [eval_states] if np.ndim(eval_states) == 0 else list(eval_states)
             E_roots, _ = bridge_energies(out["S"], H, roots_b, root_following=bridge_root_following)
+            # (kept before the diagnostics: their sensitivity checks call bridge_energies on subsets of the product
+            #  states, which replaces bridge_energies.last_vectors with vectors of fewer states)
+            root_vectors = dict(bridge_energies.last_vectors)
             if bridge_diagnostics:
                 from bridge_assembly import bridge_diagnostics as diagnose
                 diagnose(out["S"], H, [(kA[0], kA[1], iA, kB[0], kB[1], iB) for kA, iA, kB, iB in products], roots_b, E_roots)
             try:
                 # the target roots decomposed into the bridge product states (biorthogonal weights in S_n), see xr_decomposition
                 import xr_decomposition
-                from bridge_assembly import bridge_energies as _be
                 lab = np.array([[(kA[0], kA[1], iA), (kB[0], kB[1], iB)] for kA, iA, kB, iB in products])
                 S_n = np.zeros_like(out["S"][0])
                 for n in range(len(H)):
                     S_n = S_n + out["S"][n]
-                    for r, v in enumerate(_be.last_vectors.get(n, [])):
+                    for r, v in enumerate(root_vectors.get(n, [])):
                         if v is not None:
                             xr_decomposition.report(v, lab, M=S_n, names=frag_names, title=f"bridge (K = {bridge_strong}) XR[{n}]"
                                                     + (f" root {r}" if len(roots_b) > 1 else ""),

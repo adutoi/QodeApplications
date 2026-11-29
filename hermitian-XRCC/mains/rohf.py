@@ -9,6 +9,7 @@ The xyz file may also be "Sym:x,y,z;Sym:x,y,z" (Angstrom).
 """
 import sys
 import numpy as np
+import opt_einsum as oe
 import xr_paths    # (the QodeApplications directories on sys.path)
 from qode.atoms.integrals.external_engines.pybind_lible_ints import pli, lible_basis_name
 from qode.atoms.elements import atomic_number
@@ -55,9 +56,9 @@ def rohf(atoms, charge, mult, basis, aux, conv=1e-8, max_iter=300, C_guess=None,
     w, v = np.linalg.eigh(S)
     X = v[:, w > 1e-8] / np.sqrt(w[w > 1e-8])
     def JK(D):
-        J = np.einsum("Pmn,P->mn", B, np.einsum("Pkl,kl->P", B, D), optimize=True)
-        BC = np.einsum("Pmk,kl->Pml", B, D, optimize=True)
-        K = np.einsum("Pml,Pnl->mn", BC, B, optimize=True)
+        J = oe.contract("Pmn,P->mn", B, oe.contract("Pkl,kl->P", B, D), optimize=True)
+        BC = oe.contract("Pmk,kl->Pml", B, D, optimize=True)
+        K = oe.contract("Pml,Pnl->mn", BC, B, optimize=True)
         return J, K
     if C_guess is None:
         _, Cp = np.linalg.eigh(X.T @ h @ X)

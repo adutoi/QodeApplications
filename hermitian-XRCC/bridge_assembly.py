@@ -40,6 +40,7 @@ For S = 0, S_w = S_s, and
 
 import itertools
 import numpy as np
+import opt_einsum as oe
 from sympy import Rational
 from sympy.physics.wigner import wigner_9j
 from functools import lru_cache
@@ -138,8 +139,8 @@ def active_integrals(ints, n_core, n_act):
     for f1, f2 in itertools.product(range(2), repeat=2):
         m = blk(bior.T, f1, f2) + sum(blk(bior.U, nuc, f1, f2) for nuc in range(2))
         for g in range(2):
-            m = m + 4 * np.einsum("pcqc->pq", blk(bior.V, f1, g, f2, g)[:, core[g], :, core[g]]) \
-                  - 2 * np.einsum("pccq->pq", blk(bior.V, f1, g, g, f2)[:, core[g], core[g], :])
+            m = m + 4 * oe.contract("pcqc->pq", blk(bior.V, f1, g, f2, g)[:, core[g], :, core[g]]) \
+                  - 2 * oe.contract("pccq->pq", blk(bior.V, f1, g, g, f2)[:, core[g], core[g], :])
         M[f1, f2] = m[act[f1], act[f2]]
     for fs in itertools.product(range(2), repeat=4):
         V[fs] = 2 * blk(bior.V, *fs)[tuple(act[f] for f in fs)]
@@ -963,7 +964,65 @@ def bridge_overlap_check(S, xr_orders, max_order=None):
 # the bridge energies E(n) with root following
 # ---------------------------------------------------------------------------------------------------------------------
 
-def bridge_energies(S, H, roots, root_following=True, verbose=True):
+# the switch between the two routes of the generalized eigenproblem H_n x = E S_n x (pencil_eig)
+EIG_SOLVE_MAX_EST = 1e-3      # largest a priori error estimate eps |H|_1 |S^-1|_1 (Eh) of the S^-1 H route
+EIG_SOLVE_MAX_BERR = 1e-13    # largest backward error of a chosen root of the S^-1 H route (else QZ)
+
+
+def pencil_eig(H, S, method=None):
+    """
+    The real eigenpairs of the (nonsymmetric) pencil H x = E S x, sorted by E: (E, V, info), info = {"route": "solve" |
+    "qz", "est": the a priori error estimate of the solve route (Eh, None if not computed)}.
+    Two routes with the same eigenvalues and eigenvectors:
+      solve: the standard eigenproblem of S^-1 H (LU of S, threaded MKL dgeev), ~15x faster than QZ on one core and
+             threaded (n = 3000: 8 s on 16 cores; QZ n = 2000: 82 s, it runs on one core whatever the thread count);
+      qz:    scipy eig(H, S) (dggev), backward stable for any S including singular ones (infinite eigenvalues).
+    method None (default: the environment variable XR_BRIDGE_EIG, default "auto"): "auto" takes the solve route if its
+    error estimate eps |H|_1 |S^-1|_1 (|S^-1|_1 from the LAPACK condition estimate dgecon of the LU) is at most
+    EIG_SOLVE_MAX_EST (Eh), else QZ; bridge_energies also checks the backward error of the chosen roots (QZ if above
+    EIG_SOLVE_MAX_BERR).
+    Tests (dummy bridge pencils S = B^T B + e_S, H = B^T h B - 1500 e_S + noise, |H| ~ 1500 Eh as in the production runs,
+    near-linear dependence of B down to singular values^2 of 1e-13, indefinite S down to -3e-3; n = 80 against 40-digit
+    mpmath, n = 1000 against QZ): the solve route is as accurate as QZ (1e-11 Eh, backward errors 1e-15) up to an
+    estimate of ~1e-2; at 0.1 / 1 / 10 / 100 its error is 1e-10 / 1e-9 / 1e-9 ... 1e-7 / 4e-8 Eh with backward errors
+    of 1e-13 / 1e-12 / 1e-11 / 1e-10 (QZ 1e-11 Eh throughout); for an indefinite S the two differ by up to 1e-8 Eh where
+    the eigenvalue itself is ill conditioned (QZ backward error 3e-13, solve 1e-15).  The production pencils (lowest
+    eigenvalue of S^[n] 0.25 - 0.5) have estimates of ~1e-11, far from the switch.
+    """
+    from scipy.linalg import eig, lu_factor, lu_solve, get_lapack_funcs, LinAlgError
+    method = method or _os.environ.get("XR_BRIDGE_EIG", "auto")
+    if method not in ("auto", "solve", "qz"):
+        raise ValueError(f"pencil_eig: method {method!r} (auto, solve or qz)")
+    est = None
+    route = "qz"
+    if method != "qz" and np.all(np.isfinite(S)) and np.all(np.isfinite(H)):
+        try:
+            norm_S = np.linalg.norm(S, 1)
+            lu = lu_factor(S, check_finite=False)
+            gecon, = get_lapack_funcs(("gecon",), (lu[0],))
+            rcond, info = gecon(lu[0], norm_S, norm="1")
+            est = np.finfo(float).eps * np.linalg.norm(H, 1) / (rcond * norm_S) if rcond > 0 else np.inf
+            if method == "solve" or (info == 0 and est <= EIG_SOLVE_MAX_EST):
+                w, V = eig(lu_solve(lu, H, check_finite=False), check_finite=False)
+                route = "solve"
+        except (LinAlgError, ValueError, ZeroDivisionError):
+            route = "qz"
+    if route == "qz":
+        w, V = eig(H, S)
+    fin = np.isfinite(w)
+    real = np.flatnonzero(fin & (np.abs(w.imag) < 1e-8 * max(1.0, np.max(np.abs(w[fin].real)) if fin.any() else 1.0)))
+    real = real[np.argsort(w[real].real)]
+    return w[real].real, V[:, real].real, {"route": route, "est": est}
+
+
+def pencil_backward_error(H, S, E, x):
+    """|H x - E S x| / ((|H|_2 + |E| |S|_2) |x|) (the 2-norms of H and S estimated by the Frobenius norms / sqrt(n))."""
+    n = max(1, H.shape[0])
+    return float(np.linalg.norm(H @ x - E * (S @ x)) / ((np.linalg.norm(H) + abs(E) * np.linalg.norm(S)) / np.sqrt(n)
+                                                          * np.linalg.norm(x)))
+
+
+def bridge_energies(S, H, roots, root_following=True, verbose=True, eig_method=None):
     """
     E(n) of the bridge for the weak orders n = 0 ... len(H) - 1: the real eigenvalues of S_n^-1 H_n (S_n, H_n the sums of
     S[k], H[k] up to k = n) of the target roots (indices, 0 the ground state).
@@ -980,40 +1039,53 @@ def bridge_energies(S, H, roots, root_following=True, verbose=True):
     reoptimization) are far worse; well conditioned S_n (Cu2+-OH2) give the lowest roots.
     Returns ({n: array of E(n) of the roots}, {n: array of the weights of the chosen roots}); the chosen eigenvectors are
     kept in bridge_energies.last_vectors ({n: [vector per root]}).
+    The eigenproblems: pencil_eig (eig_method None / "auto": S_n^-1 H_n if its error estimate is small, else QZ); a
+    chosen root of the S_n^-1 H_n route with a backward error above EIG_SOLVE_MAX_BERR repeats that order with QZ.
     """
-    from scipy.linalg import eig
     roots = list(roots)
     S0 = S[0]
     energies, weights, vectors = {}, {}, {}
     ref = None
     S_n = np.zeros_like(S0)
     H_n = np.zeros_like(S0)
+    routes = []
+
+    def choose(E, V, n):
+        if n == 0 or not root_following or ref is None:
+            return [k if k < len(E) else None for k in roots]
+        norms = oe.contract("ij,ij->j", V, S0 @ V)
+        free = np.ones(len(E), bool)
+        chosen = []
+        for c in ref:
+            if c is None or not free.any():
+                chosen.append(None)
+                continue
+            wt = (c @ S0 @ V) ** 2 / (norms * (c @ S0 @ c))
+            wt[~free] = -1
+            j = int(np.argmax(wt))
+            free[j] = False
+            chosen.append(j)
+        return chosen
+
     for n in range(len(H)):
         S_n = S_n + S[n]
         H_n = H_n + H[n]
-        w, V = eig(H_n, S_n)
-        real = np.flatnonzero(np.isfinite(w) & (np.abs(w.imag) < 1e-8 * max(1.0, np.nanmax(np.abs(w[np.isfinite(w)].real)))))
-        real = real[np.argsort(w[real].real)]
-        V = V[:, real].real
-        E = w[real].real
+        t0 = _time.time()
+        E, V, info = pencil_eig(H_n, S_n, eig_method)
+        chosen = choose(E, V, n)
+        berr = max([pencil_backward_error(H_n, S_n, E[j], V[:, j]) for j in chosen if j is not None], default=0.0)
+        note = ""
+        if info["route"] == "solve" and berr > EIG_SOLVE_MAX_BERR and (eig_method or _os.environ.get("XR_BRIDGE_EIG", "auto")) == "auto":
+            note = f" -> QZ (backward error {berr:.1e})"
+            E, V, info = pencil_eig(H_n, S_n, "qz")
+            chosen = choose(E, V, n)
+            berr = max([pencil_backward_error(H_n, S_n, E[j], V[:, j]) for j in chosen if j is not None], default=0.0)
+        routes.append(f"{n}: {'S^-1 H' if info['route'] == 'solve' or note else 'QZ'}{note} ("
+                      + (f"estimate {info['est']:.0e}, " if info["est"] is not None else "")
+                      + f"backward error {berr:.0e}, {_time.time() - t0:.0f} s)")
         lowest = np.array([E[k] if k < len(E) else np.nan for k in roots])
-        if n == 0 or not root_following or ref is None:
-            chosen = [k if k < len(E) else None for k in roots]
-            if n == 0:
-                ref = [V[:, k] if k is not None else None for k in chosen]
-        else:
-            norms = np.einsum("ij,ij->j", V, S0 @ V)
-            free = np.ones(len(E), bool)
-            chosen = []
-            for c in ref:
-                if c is None or not free.any():
-                    chosen.append(None)
-                    continue
-                wt = (c @ S0 @ V) ** 2 / (norms * (c @ S0 @ c))
-                wt[~free] = -1
-                j = int(np.argmax(wt))
-                free[j] = False
-                chosen.append(j)
+        if n == 0:
+            ref = [V[:, k] if k is not None else None for k in chosen]
         energies[n] = np.array([E[j] if j is not None else np.nan for j in chosen])
         vectors[n] = [V[:, j] if j is not None else None for j in chosen]
         weights[n] = np.array([((ref[i] @ S0 @ V[:, j]) ** 2 / ((V[:, j] @ S0 @ V[:, j]) * (ref[i] @ S0 @ ref[i])))
@@ -1022,6 +1094,8 @@ def bridge_energies(S, H, roots, root_following=True, verbose=True):
             print(f"bridge XR[{n}] root following: the roots {[int(np.searchsorted(E, e)) for e in energies[n]]} of "
                   f"the real eigenvalues (weights of the XR[0] target vectors {np.round(weights[n], 3)}) instead of the "
                   f"lowest ones {lowest} (spurious roots of an indefinite S^[{n}])")
+    if verbose:
+        print(f"bridge E(n) eigenproblems ({S0.shape[0]} product states): " + "; ".join(routes))
     bridge_energies.last_vectors = vectors    # (the chosen eigenvectors per order, for the decomposition)
     return energies, weights
 
@@ -1048,25 +1122,20 @@ def bridge_diagnostics(S, H, labels, roots, energies, window=0.02, mix_thresh=0.
     labels: per product state (charge A, mult A, i_A, charge B, mult B, i_B) (the "products" of bridge_out).
     Skipped (printed) for more than max_dim product states.  Returns {n: (min, max) of the variation of E(n)} (Eh).
     """
-    from scipy.linalg import eig
     roots = list(roots)
     labels = np.asarray(labels)
     D = S[0].shape[0]
-    # intruders
-    w0, V0 = eig(H[0], S[0])
-    real0 = np.flatnonzero(np.isfinite(w0) & (np.abs(w0.imag) < 1e-8 * max(1.0, np.nanmax(np.abs(w0[np.isfinite(w0)].real)))))
-    real0 = real0[np.argsort(w0[real0].real)]
-    refs = [V0[:, real0[k]].real if k < len(real0) else None for k in roots]
+    # intruders (the eigenproblems as in bridge_energies, pencil_eig)
+    E0, V0, _ = pencil_eig(H[0], S[0])
+    refs = [V0[:, k] if k < len(E0) else None for k in roots]
     warned = False
     S_n = np.zeros_like(S[0]); H_n = np.zeros_like(S[0])
     for n in range(len(H)):
         S_n = S_n + S[n]; H_n = H_n + H[n]
         if n == 0:
             continue
-        w, V = eig(H_n, S_n)
-        real = np.flatnonzero(np.isfinite(w) & (np.abs(w.imag) < 1e-8 * max(1.0, np.nanmax(np.abs(w[np.isfinite(w)].real)))))
-        E, V = w[real].real, V[:, real].real
-        norms = np.einsum("ij,ij->j", V, S[0] @ V)
+        E, V, _ = pencil_eig(H_n, S_n)
+        norms = oe.contract("ij,ij->j", V, S[0] @ V)
         for i, c in enumerate(refs):
             if c is None or not np.isfinite(energies[n][i]):
                 continue

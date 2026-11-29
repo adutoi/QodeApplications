@@ -214,6 +214,9 @@ def _cg_factor(mult_bra, mult_ket, rank2):
     k, q = Rational(rank2, 2), S_I - S_J
     return float(CG(S_J, S_J, k, q, S_I, S_I).doit())
 
+_SLOT_ORBITALS_OK = [True]    # hummr's compute_density_sector takes slot_orbitals (False after a TypeError)
+
+
 def to_cg_convention(dens_name, channel, data):
     """
     The XR machinery (coupl_fac.recoupling_factor, dens_util.reversed_densities_spin_adapt)
@@ -630,13 +633,27 @@ class HummrXRFragment:
                                                     ket_sector[1], list(bra_vecs), list(ket_vecs), channel[2], path,
                                                     list(slot_axis), np.ascontiguousarray(tensor, dtype=float), restrict)
 
-    def density_sector(self, n_c, n_a, restr_ca, bra_sector, ket_sector, bra_vecs, ket_vecs):
+    def density_sector(self, n_c, n_a, restr_ca, bra_sector, ket_sector, bra_vecs, ket_vecs, slot_orbitals=None):
         """
         active densities of the operator string (n_c, n_a, restr_ca) for one bra x ket sector pair
-        ((chg, mult) each), all channels, as hummr returns them: {channel: ndarray (bra, ket, orbitals...)}
+        ((chg, mult) each), all channels, as hummr returns them: {channel: ndarray (bra, ket, orbitals...)};
+        slot_orbitals: per output slot (operator order) the orbitals kept, in this order (e.g. only the weak orbitals
+        of the bridge), None: all.  hummr forms the output without the others (builds without the argument: the full
+        densities, cut here)
         """
-        return self._engine.compute_density_sector(n_c, n_a, restr_ca, bra_sector[0], bra_sector[1], ket_sector[0],
-                                                   ket_sector[1], list(bra_vecs), list(ket_vecs))
+        args = (n_c, n_a, restr_ca, bra_sector[0], bra_sector[1], ket_sector[0], ket_sector[1], list(bra_vecs),
+                list(ket_vecs))
+        if slot_orbitals is None:
+            return self._engine.compute_density_sector(*args)
+        slots = [[int(o) for o in orbs] for orbs in slot_orbitals]
+        if _SLOT_ORBITALS_OK[0]:
+            try:
+                return self._engine.compute_density_sector(*args, slots)
+            except TypeError:
+                _SLOT_ORBITALS_OK[0] = False
+        full = self._engine.compute_density_sector(*args)
+        return {ch: np.ascontiguousarray(np.asarray(a)[np.ix_(range(a.shape[0]), range(a.shape[1]), *slots)])
+                for ch, a in full.items()}
 
     def transformed_contracted_sector(self, n_c, n_a, restr_ca, bra_sector, ket_sector, bra_vecs, ket_vecs, factors,
                                       t_slot, tensor, chunk_bytes):

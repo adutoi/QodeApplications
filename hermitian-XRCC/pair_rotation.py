@@ -36,6 +36,7 @@ the orbital guess of a hummr input, so that the selection, hummr and the state o
 """
 
 import numpy as np
+import opt_einsum as oe
 import scipy.linalg as sla
 from qode.math.tensornet import raw
 
@@ -122,7 +123,7 @@ def csf_E_matrix(fragment, sector, kappa):
         rank0 = [np.asarray(rho) for channel, rho in dens.items() if channel[2] == 0]
         if len(rank0) != 1:
             raise RuntimeError(f"expected one rank-0 ca channel for sector {sector}, found {len(rank0)}")
-        K[b0:b0 + chunk] = np.einsum("bkpq,pq->bk", rank0[0], kappa, optimize=True)
+        K[b0:b0 + chunk] = oe.contract("bkpq,pq->bk", rank0[0], kappa, optimize=True)
     return K
 
 
@@ -272,5 +273,5 @@ def mirror_deviation(S_AB, R_A, R_B, tol=1e-8):
                     elif d[j] != dj:
                         return np.inf                       # no mirror relation (not a homodimer)
     M = d[:, None] * R_A
-    t = np.sign(np.einsum("ij,ij->j", M, R_B))
+    t = np.sign(oe.contract("ij,ij->j", M, R_B))
     return np.abs(R_B - M * t[None, :]).max()

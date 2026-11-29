@@ -17,6 +17,7 @@
 #
 
 import numpy as np
+import opt_einsum as oe
 import densities
 from get_xr_result import get_xr_states, get_xr_H
 from qode.util import sort_eigen
@@ -32,7 +33,7 @@ def get_adapted_overlaps(frag_map, dl, dr, d_slices):
         raise ValueError("charges are not symmtrically sampled around zero, as currently required by this function")
     overlaps = {}
     for chg in d_slices[frag_map[1]].keys():
-        overlaps[chg * (-1)] = np.einsum("kl,il->ki", dl[d_slices[frag_map[0]][chg * (-1)], d_slices[frag_map[1]][chg]],
+        overlaps[chg * (-1)] = oe.contract("kl,il->ki", dl[d_slices[frag_map[0]][chg * (-1)], d_slices[frag_map[1]][chg]],
                                                       dr[d_slices[frag_map[0]][chg * (-1)], d_slices[frag_map[1]][chg]])
     return overlaps
 
@@ -101,8 +102,8 @@ def get_gs(current_state_dict, d_sl, H1_new, H2_new, monomer_charges, target_sta
         for chg0 in monomer_charges[0]:
             for chg1 in monomer_charges[1]:
                 H2_new[d_sl[0][chg0], d_sl[1][chg1], d_sl[0][chg0], d_sl[1][chg1]] +=\
-                    np.einsum("ij,kl->ikjl", H1_new[0][d_sl[0][chg0], d_sl[0][chg0]], np.eye(current_state_dict[1][chg1])) +\
-                    np.einsum("ij,kl->ikjl", np.eye(current_state_dict[0][chg0]), H1_new[1][d_sl[1][chg1], d_sl[1][chg1]])
+                    oe.contract("ij,kl->ikjl", H1_new[0][d_sl[0][chg0], d_sl[0][chg0]], np.eye(current_state_dict[1][chg1])) +\
+                    oe.contract("ij,kl->ikjl", np.eye(current_state_dict[0][chg0]), H1_new[1][d_sl[1][chg1], d_sl[1][chg1]])
         H2_new = H2_new.reshape(n_states[0] * n_states[1],
                                 n_states[0] * n_states[1])
         full_eigvals_raw, full_eigvec_l_unsorted, full_eigvec_r_unsorted = sp.linalg.eig(H2_new, left=True, right=True)
@@ -190,13 +191,13 @@ def state_gradients(frag_ind, ints, dens_builder_stuff, dens, monomer_charges, n
 
     # intermediates for S^{-1} terms left
     if grad_level == "full":
-        H_dr = np.einsum("ik,k->i", H_no_dets, dr.reshape((H_no_dets.shape[1])))
-        dl_partial_H_dr = np.einsum("il,ml->im", dl, H_dr.reshape(dl.shape))
+        H_dr = oe.contract("ik,k->i", H_no_dets, dr.reshape((H_no_dets.shape[1])))
+        dl_partial_H_dr = oe.contract("il,ml->im", dl, H_dr.reshape(dl.shape))
 
     # intermediates for S^{-1} terms right
     if grad_level == "full":
-        H_dl = np.einsum("ik,i->k", H_no_dets, dl.reshape((H_no_dets.shape[0])))
-        dl_H_dr_partial = np.einsum("il,ml->im", H_dl.reshape(dl.shape), dr)
+        H_dl = oe.contract("ik,i->k", H_no_dets, dl.reshape((H_no_dets.shape[0])))
+        dl_H_dr_partial = oe.contract("il,ml->im", H_dl.reshape(dl.shape), dr)
 
     E_prefac = -1
     if grad_level == "full":
@@ -205,41 +206,41 @@ def state_gradients(frag_ind, ints, dens_builder_stuff, dens, monomer_charges, n
     for chg in monomer_charges[frag_map[0]]:
         if dets:
             # compress state to smaller configuration space
-            c0 = np.einsum("ip,qp->iq", state_coeffs[frag_map[0]][chg], np.array(dets[chg])) 
+            c0 = oe.contract("ip,qp->iq", state_coeffs[frag_map[0]][chg], np.array(dets[chg])) 
         else:
             c0 = state_coeffs[frag_map[0]][chg]
-        gradient_states[chg] = np.einsum("pi,ki->kp", H1[frag_map[0]][c_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]], new_overlaps[chg])  # frag A monomer H term
-        gradient_states[chg] += E_prefac * np.einsum("ip,ki->kp", c0, new_overlaps[chg]) * E  # E term
+        gradient_states[chg] = oe.contract("pi,ki->kp", H1[frag_map[0]][c_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]], new_overlaps[chg])  # frag A monomer H term
+        gradient_states[chg] += E_prefac * oe.contract("ip,ki->kp", c0, new_overlaps[chg]) * E  # E term
         if frag_ind == 0:
             gradient_states[chg] += H2[c_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]].T  # dimer H term
         else:
             gradient_states[chg] += H2[d_slices[frag_map[0]][chg], c_slices[frag_map[0]][chg]]  # dimer H term
         # this line also relies on equal charges on fragments A and B
-        gradient_states[chg] += np.einsum("ip,ki->kp", c0, H1[frag_map[1]][d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])  # frag B monomer H term
+        gradient_states[chg] += oe.contract("ip,ki->kp", c0, H1[frag_map[1]][d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])  # frag B monomer H term
         #if not "full" in grad_level:
         #    gradient_states[chg] *= 2
 
         # TODO: check for stronger interacting systems whether this should be the one term for the "herm" gradient option
         # the following is the contribution <psi psi | H - E | phi psi>
         if "full" in grad_level:
-            gradient_states[chg] += np.einsum("ip,ki->kp", H1_new[frag_map[0]][d_slices[frag_map[0]][chg], c_slices[frag_map[0]][chg]], new_overlaps[chg])  # frag A monomer H term
-            gradient_states[chg] += E_prefac * np.einsum("ip,ik->kp", c0, new_overlaps[chg]) * E  # E term
+            gradient_states[chg] += oe.contract("ip,ki->kp", H1_new[frag_map[0]][d_slices[frag_map[0]][chg], c_slices[frag_map[0]][chg]], new_overlaps[chg])  # frag A monomer H term
+            gradient_states[chg] += E_prefac * oe.contract("ip,ik->kp", c0, new_overlaps[chg]) * E  # E term
             if frag_ind == 0:
                 gradient_states[chg] += H2_new[c_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]].T  # dimer H term
             else:
                 gradient_states[chg] += H2_new[d_slices[frag_map[0]][chg], c_slices[frag_map[0]][chg]]  # dimer H term
             # this line also relies on equal charges on fragments A and B
-            gradient_states[chg] += np.einsum("ip,ki->kp", c0, H1_new[frag_map[1]][d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])  # frag B monomer H term
+            gradient_states[chg] += oe.contract("ip,ki->kp", c0, H1_new[frag_map[1]][d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])  # frag B monomer H term
             
         # the following are the two terms from the derivative with respect to S^{-1} from the left
         if grad_level == "full":
-            gradient_states[chg] -= np.einsum("mp,im->ip", c0, dl_partial_H_dr[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])
-            gradient_states[chg] -= np.einsum("kp,ki->ip", c0, dl_partial_H_dr[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])
+            gradient_states[chg] -= oe.contract("mp,im->ip", c0, dl_partial_H_dr[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])
+            gradient_states[chg] -= oe.contract("kp,ki->ip", c0, dl_partial_H_dr[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]])
 
         # the following are the two terms from the derivative with respect to S^{-1} from the right
         if grad_level == "full":
-            gradient_states[chg] -= np.einsum("im,mp->ip", dl_H_dr_partial[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]], c0)
-            gradient_states[chg] -= np.einsum("ki,kp->ip", dl_H_dr_partial[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]], c0)
+            gradient_states[chg] -= oe.contract("im,mp->ip", dl_H_dr_partial[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]], c0)
+            gradient_states[chg] -= oe.contract("ki,kp->ip", dl_H_dr_partial[d_slices[frag_map[0]][chg], d_slices[frag_map[0]][chg]], c0)
         
     return gs_energy, gradient_states, dl, dr
 
