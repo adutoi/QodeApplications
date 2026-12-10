@@ -170,6 +170,328 @@ BRIDGE_MEMDEBUG = _os.environ.get("XR_BRIDGE_MEMDEBUG", "") == "1"
 DROP_BLOCK_RESULTS = _os.environ.get("XR_BRIDGE_DROP_BLOCKS", "1") != "0"
 
 
+try:
+    from hummr_dens import cache_audit
+except ImportError:
+    class cache_audit:
+        set_phase = staticmethod(lambda name: None)
+
+# Between the weak spin blocks (XR_BRIDGE_BLOCK_RELEASE=1, default): the kernel memo goes to the disk spill (read
+# back on its next request, never recomputed; kept in memory without a spill directory), the embedded vectors of the
+# sigma routes are dropped (rebuilt on request, a scatter of the state vectors), and malloc_trim(0) returns the free
+# arena pages (heap.trim only trims when the free arena bytes grew, which they do not when freed pages are reused).
+# The (11|3) triplet K=1 entered its largest block with 69 GB, of them 6.5 GB memo, 1.8 GB embedded vectors and
+# ~12 GB free arena pages, and its order-2 potential terms there need more than 36 GB on top.
+BLOCK_RELEASE = _os.environ.get("XR_BRIDGE_BLOCK_RELEASE", "1") == "1"
+# The order of the weak spin blocks (XR_BRIDGE_BLOCK_ORDER): "size" (default) the largest dimension first, i.e. at the
+# lowest memory (the blocks add up into the same matrices, the order changes nothing else), "spin" ascending S_w.
+BLOCK_ORDER = _os.environ.get("XR_BRIDGE_BLOCK_ORDER", "size")
+
+def _release_block_caches(mon, S2w):
+    """after the terms of one weak spin: collects the blocks of its terms (reference cycles), whose pre-contraction
+    caches then drop their intermediates from the shared caches (precontract._forget_storage; no later S_w uses them);
+    with BLOCK_RELEASE also the kernel memo (to the disk spill) and the embedded vectors, then malloc_trim"""
+    import gc
+    import precontract as _pc
+    before = dict(_pc.FORGET_STATS)
+    gc.collect()
+    if mon:
+        mon.stage(f"S2w {S2w}: pre-contraction caches of the block dropped ({_pc.FORGET_STATS['storages'] - before['storages']} "
+                  f"storages, {_pc.FORGET_STATS['entries'] - before['entries']} intermediates, "
+                  f"{(_pc.FORGET_STATS['bytes'] - before['bytes']) / 1e9:.2f} GB in the LRU caches)")
+    if not BLOCK_RELEASE:
+        return
+    memo = emb = rest = 0
+    try:
+        from hummr_dens import streamed
+        if streamed.SPILL_DIR is not None:
+            memo = streamed._kernel_memo_bytes[0]
+            streamed._kernel_memo_evict(0)
+            memo -= streamed._kernel_memo_bytes[0]
+        for p in list(streamed.INSTANCES):
+            sr = getattr(p, "_sigma_route", None)
+            if sr is not None and getattr(sr, "_emb", None):
+                emb += sum(sum(getattr(a, "nbytes", 0) for a in (v if isinstance(v, (list, tuple)) else
+                                                                  v.values() if isinstance(v, dict) else [v]))
+                           for v in sr._emb.values())
+                sr._emb.clear()
+            if sr is not None and hasattr(sr, "clear_rest"):
+                rest += sr.clear_rest()
+    except ImportError:
+        pass
+    gc.collect()
+    import heap
+    trimmed = 0
+    if heap._libc is not None:
+        r0 = heap.rss()
+        heap._libc.malloc_trim(0)
+        trimmed = max(r0 - heap.rss(), 0)
+        heap._last_free[0] = heap._libc.mallinfo2().fordblks
+    if mon:
+        mon.stage(f"S2w {S2w}: released between blocks (kernel memo {memo / 1e9:.2f} GB to the spill, embedded vectors "
+                  f"{emb / 1e9:.2f} GB, open-index cache {rest / 1e9:.2f} GB, malloc_trim {trimmed / 1e9:.2f} GB)")
+    else:
+        print(f"bridge S2w {S2w}: released kernel memo {memo / 1e9:.2f} GB (spill), embedded vectors {emb / 1e9:.2f} GB, "
+              f"open-index cache {rest / 1e9:.2f} GB, "
+              f"malloc_trim {trimmed / 1e9:.2f} GB", flush=True)
+    if BIG_ARRAYS:
+        big_array_census(f"after S2w {S2w}")
+    if TRACE_MALLOC:
+        trace_malloc_report(f"after S2w {S2w}")
+
+# XR_BRIDGE_BIGARRAYS=1 (diagnostics): after each weak spin block, the numpy arrays above 10 MB that Python objects
+# still reference, grouped by their holder (container type, owner class and attribute / key), to find what stays alive
+BIG_ARRAYS = _os.environ.get("XR_BRIDGE_BIGARRAYS", "0") == "1"
+# XR_STACK_ON_USR1=1 (diagnostics): the Python stacks of all threads to stderr on SIGUSR1 (faulthandler; no cost until
+# then), e.g. sent by a watchdog when the RSS jumps, to find the allocation site of a transient peak
+if _os.environ.get("XR_STACK_ON_USR1", "0") == "1":
+    import faulthandler as _fh, signal as _signal, sys as _sys
+    _fh.register(_signal.SIGUSR1, file=_sys.stderr, all_threads=True)
+# with it, XR_BRIDGE_BIGARRAYS_EVERY=<s>: also during the terms, between transitions (heap.PERIODIC), the RSS, heap,
+# cache inventory and census at most every <s> seconds (where the memory grows within one long stage)
+BIG_ARRAYS_EVERY = float(_os.environ.get("XR_BRIDGE_BIGARRAYS_EVERY", "0"))
+
+def _periodic_census():
+    import heap, time as _t
+    i = heap.info()
+    print(f"PERIODIC [{_t.strftime('%H:%M:%S')}] RSS {heap.rss() / 1e9:.2f} GB, heap in use "
+          f"{(i.uordblks if i else 0) / 1e9:.2f} / free {(i.fordblks if i else 0) / 1e9:.2f} / mmapped "
+          f"{(i.hblkhd if i else 0) / 1e9:.2f} GB", flush=True)
+    if CACHE_INVENTORY:
+        print(f"PERIODIC caches {cache_inventory()}", flush=True)
+    big_array_census("periodic", top=12)
+
+if BIG_ARRAYS and BIG_ARRAYS_EVERY > 0:
+    import heap as _heap
+    _heap.PERIODIC.append([BIG_ARRAYS_EVERY, _periodic_census, _time.monotonic()])
+
+def big_array_census(tag, min_bytes=int(float(_os.environ.get("XR_BRIDGE_BIGARRAYS_MIN", "1e6"))), top=30):
+    import gc
+    from collections import defaultdict
+
+    import sys as _sys
+    mods = {id(m.__dict__): m.__name__ for m in list(_sys.modules.values()) if hasattr(m, "__dict__")}
+
+    owners, chains = {}, {}
+
+    def owner(d):
+        if id(d) not in owners:
+            owners[id(d)] = _owner(d)
+        return owners[id(d)]
+
+    def _owner(d):
+        for r in gc.get_referrers(d):
+            if getattr(r, "__dict__", None) is d:
+                return type(r).__module__ + "." + type(r).__qualname__
+            if isinstance(r, dict) and id(r) in mods:          # a module-level dict: <module>.<name>
+                name = next((k for k, v in r.items() if v is d), "?")
+                return f"{mods[id(r)]}.{name}"
+            rd = getattr(r, "__dict__", None)                  # an attribute (inline values, Python >= 3.13)
+            if isinstance(rd, dict) and not isinstance(r, type):
+                name = next((k for k, v in rd.items() if v is d), None)
+                if name is not None:
+                    return f"{type(r).__module__}.{type(r).__qualname__}.{name}"
+            if isinstance(r, dict):                            # an attribute: <class>.<attribute>
+                name = next((k for k, v in r.items() if v is d), None)
+                if isinstance(name, str):
+                    inst = next((o for o in gc.get_referrers(r) if getattr(o, "__dict__", None) is r), None)
+                    if inst is not None:
+                        return f"{type(inst).__qualname__}.{name}"
+        return None
+
+    def chain(d, depth=6):
+        """the referrer path of an unlabelled container (diagnostics): type names, with the key or attribute under
+        which each holder keeps the previous object; a closure cell is followed to its function"""
+        path, cur, mine = [], d, set()
+        seen_ids = {id(d)}
+        import types as _types
+        for _ in range(depth):
+            refs = gc.get_referrers(cur)
+            mine.add(id(refs))
+            refs = [r for r in refs if id(r) not in seen_ids and id(r) not in mine and r is not objs
+                    and not isinstance(r, _types.FrameType)]
+            if not refs:
+                break
+            r = next((x for x in refs if isinstance(x, _types.FunctionType)), refs[0])
+            seen_ids.add(id(r))
+            if isinstance(r, _types.FunctionType):
+                path.append(f"function {r.__module__}.{r.__qualname__}")
+                break
+            if isinstance(r, dict):
+                k = next((k for k, v in r.items() if v is cur), "?")
+                path.append(f"dict[{str(k)[:40]}]")
+            elif isinstance(r, tuple) and isinstance(cur, _types.CellType):
+                fn = next((x for x in gc.get_referrers(r) if isinstance(x, _types.FunctionType)), None)
+                if fn is not None:
+                    path.append(f"closure of {fn.__module__}.{fn.__qualname__}")
+                    break
+                path.append(f"tuple({len(r)})")
+            elif isinstance(r, (list, tuple)):
+                path.append(f"{type(r).__name__}({len(r)})")
+            else:
+                name = next((k for k, v in getattr(r, "__dict__", {}).items() if v is cur), "")
+                path.append(f"{type(r).__module__}.{type(r).__qualname__}.{name}")
+            cur = r
+        return " <- ".join(path)
+
+    def describe(obj, arr):
+        t = type(obj)
+        if isinstance(obj, dict):
+            key = next((k for k, v in obj.items() if v is arr or (isinstance(v, tuple) and any(x is arr for x in v))),
+                       None)
+            if len(obj) > 8 and key is not None:
+                key = type(key).__name__                       # a cache: group its entries
+            o = owner(obj)
+            if o:
+                return f"{o}.{key}"
+            if id(obj) not in chains:
+                chains[id(obj)] = chain(obj)
+            return f"dict[{str(key)[:60]}] ({len(obj)} items) <- {chains[id(obj)]}"
+        if isinstance(obj, (list, tuple)):
+            return f"{t.__name__} of {len(obj)}"
+        return f"{t.__module__}.{t.__qualname__}"
+
+    seen, groups = {}, defaultdict(lambda: [0, 0, set()])
+    # (arrays reachable from known structures, labelled directly: the explicit small densities of the providers)
+    known = {}
+    def collect(x, label, depth=0):
+        if isinstance(x, np.ndarray):
+            b = x
+            while isinstance(getattr(b, "base", None), np.ndarray):
+                b = b.base
+            known.setdefault(id(b), label)
+        elif isinstance(x, dict) and depth < 8:
+            for v in x.values():
+                collect(v, label, depth + 1)
+        elif isinstance(x, (list, tuple)) and depth < 8:
+            for v in x:
+                collect(v, label, depth + 1)
+    try:
+        from hummr_dens.streamed import INSTANCES as _inst
+        for p in list(_inst):
+            collect(getattr(p, "active_small", None), "StreamedDensities.active_small (explicit small densities)")
+            collect(getattr(p, "overlaps", None), "StreamedDensities.overlaps")
+    except ImportError:
+        pass
+    objs = gc.get_objects()
+    for obj in objs:
+        try:
+            refs = gc.get_referents(obj)
+        except Exception:
+            continue
+        # arrays in tuples of atomic objects (e.g. (array, float) memo entries): the tuples are untracked by gc
+        flat = []
+        def untracked(r, depth=0):
+            # containers gc does not track (tuples / dicts of atomic objects, e.g. {key: ndarray}): their arrays
+            for x in (r.values() if isinstance(r, dict) else r):
+                if isinstance(x, np.ndarray):
+                    flat.append(x)
+                elif isinstance(x, (tuple, dict)) and not gc.is_tracked(x) and depth < 4:
+                    untracked(x, depth + 1)
+        for r in refs:
+            if isinstance(r, (tuple, dict)) and not gc.is_tracked(r):
+                untracked(r)
+            else:
+                flat.append(r)
+        for r in flat:
+            if not isinstance(r, np.ndarray):
+                continue
+            b = r
+            while isinstance(getattr(b, "base", None), np.ndarray):
+                b = b.base
+            if b.nbytes < min_bytes or id(b) in seen:
+                continue
+            seen[id(b)] = b.nbytes
+            g = groups[known[id(b)] if id(b) in known else describe(obj, r)]
+            g[0] += b.nbytes; g[1] += 1
+            if len(g[2]) < 3:
+                g[2].add(str(b.shape))
+    total = sum(seen.values())
+    print(f"BIG ARRAYS [{tag}] {len(seen)} arrays >= {min_bytes / 1e6:.0f} MB, {total / 1e9:.2f} GB", flush=True)
+    for k, (nb, n, shapes) in sorted(groups.items(), key=lambda kv: -kv[1][0])[:top]:
+        print(f"BIG ARRAYS [{tag}]   {nb / 1e9:7.2f} GB in {n:5d}: {k}; shapes {', '.join(sorted(shapes))}", flush=True)
+
+# XR_BRIDGE_TRACEMALLOC=1 (diagnostics): tracemalloc from before the weak blocks on; after each block the live traced
+# allocations of numpy (domain 389047) and of Python grouped by allocation site (traceback), compared with mallinfo's
+# mmapped (what neither traces is C/C++ memory)
+TRACE_MALLOC = _os.environ.get("XR_BRIDGE_TRACEMALLOC", "0") == "1"
+
+def trace_malloc_report(tag, top=25):
+    import tracemalloc, heap
+    if not tracemalloc.is_tracing():
+        tracemalloc.start(int(_os.environ.get("XR_BRIDGE_TRACEMALLOC_FRAMES", "12")))
+        print(f"TRACEMALLOC [{tag}] started; mmapped {heap._libc.mallinfo2().hblkhd / 1e9:.2f} GB", flush=True)
+        return
+    import gc
+    gc.collect()
+    snap = tracemalloc.take_snapshot()
+    np_dom = snap.filter_traces([tracemalloc.DomainFilter(True, 389047)])
+    py_dom = snap.filter_traces([tracemalloc.DomainFilter(False, 389047)])
+    tot = lambda sn: sum(t.size for t in sn.traces)
+    mi = heap._libc.mallinfo2()
+    print(f"TRACEMALLOC [{tag}] live since start: numpy {tot(np_dom) / 1e9:.2f} GB ({len(np_dom.traces)}), python "
+          f"{tot(py_dom) / 1e9:.2f} GB; mmapped {mi.hblkhd / 1e9:.2f} GB, heap in use {mi.uordblks / 1e9:.2f} GB", flush=True)
+    for st in np_dom.statistics("traceback")[:top]:
+        if st.size < 1e7:
+            break
+        frames = [f"{_os.path.basename(f.filename)}:{f.lineno}" for f in st.traceback]
+        print(f"TRACEMALLOC [{tag}]   {st.size / 1e9:6.2f} GB in {st.count:5d}: {' < '.join(reversed(frames[-12:]))}", flush=True)
+
+CACHE_INVENTORY = _os.environ.get("XR_BRIDGE_CACHES", "0") == "1"
+
+def cache_inventory():
+    """(XR_BRIDGE_CACHES=1, with XR_BRIDGE_MEMDEBUG) the bytes held by every cache the weak terms fill: the kernel memo,
+    per density provider (hummr_dens.streamed.StreamedDensities) its explicit / reuse / transformed / batch / chunk
+    caches and the v_b caches of its sigma route, the density caches of the hummr engines (the fragment's own, the
+    extended and J engines of the sigma route), the pre-contraction caches; in GB"""
+    GB, out = 1e9, []
+    try:
+        from hummr_dens import streamed
+    except ImportError:
+        return "(no hummr_dens)"
+    out.append(f"kernel memo {streamed._kernel_memo_bytes[0] / GB:.2f} ({len(streamed._kernel_memo)})")
+    engines, nb = {}, lambda d: sum(sum(a.nbytes for a in v) if isinstance(v, (list, tuple)) else
+                                    sum(a.nbytes for a in v.values()) if isinstance(v, dict) else
+                                    getattr(v, "nbytes", 0) for v in d.values())
+    for p in sorted(list(streamed.INSTANCES), key=id):
+        try:
+            sr = p._sigma_route
+            chunk = 0
+            for v in p._chunk_memo.values():
+                for part in v:
+                    chunk += nb(part) if isinstance(part, dict) else sum(getattr(a, "nbytes", 0) for a in part)
+            parts = [f"explicit {p._cache_bytes / GB:.2f} ({len(p._cache)})", f"reuse {p._reuse_bytes / GB:.2f}",
+                     f"transformed {p._transform_bytes / GB:.2f}", f"batch {p._batch_bytes / GB:.2f}",
+                     f"chunk {chunk / GB:.2f}"]
+            if sr is not None:
+                parts.append(f"sigma v {(sr._v_bytes + sr._v3_bytes) / GB:.2f}, emb {nb(sr._emb) / GB:.2f}, "
+                             f"open-index {getattr(sr, '_rest_bytes', 0) / GB:.2f}")
+            if p.memory_budget is not None:
+                parts.append(f"limit {p.memory_budget / GB:.2f}")
+            out.append(f"provider {id(p) % 100000}: " + ", ".join(parts))
+            frag = p.fragment
+            engines[id(frag._engine)] = ("own", frag._engine)
+            for store in ("_sigma_ext", "_sigma_j"):
+                for entry in frag.__dict__.get(store, {}).values():
+                    if entry[0] is not frag:
+                        engines[id(entry[0]._engine)] = (store[7:], entry[0]._engine)
+        except Exception as err:    # (diagnostics only)
+            out.append(f"provider {id(p) % 100000}: ({type(err).__name__}: {err})")
+    for kind, eng in engines.values():
+        if hasattr(eng, "memory_info"):          # CIManager::memoryInfo (bytes)
+            m = eng.memory_info()
+            out.append(f"engine {kind} {id(eng) % 100000}: cached engines {m['counted'] / GB:.2f} "
+                       f"({int(m['engines'])}; vectors {m['vectors'] / GB:.2f}, op lists {m['engine_ops'] / GB:.2f}), "
+                       f"shared ops {m['shared_ops'] / GB:.2f}, tables {m['tables'] / GB:.2f}, intermediate spaces "
+                       f"{m['intermediate_spaces'] / GB:.2f} / {m['intermediate_cfgs'] / GB:.2f}, last open "
+                       f"{m['last_open'] / GB:.2f}")
+        elif hasattr(eng, "density_cache_info"):
+            n, total, largest, peak = eng.density_cache_info()
+            out.append(f"engine {kind} {id(eng) % 100000}: {total / GB:.2f} ({n}, peak {peak / GB:.2f})")
+    import precontract as _pc
+    out.append(f"precontract small {_pc._small_bytes / GB:.2f}, large {_pc._large_bytes / GB:.2f}")
+    return "; ".join(out)
+
 class _StageMonitor(object):
     def __init__(self):
         import threading, time as _t
@@ -204,6 +526,10 @@ class _StageMonitor(object):
               f"{_pc._unbounded_bytes / 1e9:.2f} GB (cumulative), small >1MB {_pc._small_bytes / 1e9:.2f} GB, large "
               f"{_pc._large_bytes / 1e9:.2f} GB", flush=True)
         memory_report(f"bridge {name}")
+        if CACHE_INVENTORY:
+            print(f"BRIDGE CACHES [{name}] {cache_inventory()}", flush=True)
+        if BIG_ARRAYS and "V2" in name:
+            big_array_census(name.strip())
         if self.trace:
             import tracemalloc
             snap = tracemalloc.take_snapshot()
@@ -333,6 +659,11 @@ class BridgeAssembly(object):
         # (bridge_parallel: the loop in forked workers if XR_WORKERS > 1, the transitions of the first
         #  fragment in XR_term.dimer_matrix shared among them, their parts of out summed)
         def body():
+            if BIG_ARRAYS:
+                big_array_census("before the weak blocks")
+            if TRACE_MALLOC:
+                trace_malloc_report("before the weak blocks")
+            blocks = []
             for S2w in sorted({key[0] for _, key, _, _, _, _ in expansion}):
                 part = [e for e in expansion if e[1][0] == S2w]
                 # the pairs of weak sectors reached (dimer-sector ordering of XR_term.dimer_matrix restricted to them)
@@ -341,12 +672,18 @@ class BridgeAssembly(object):
                 for wA, wB in pairs:
                     offset[wA, wB] = start
                     start += self.n_states[0][wA[0]][wA[1]] * self.n_states[1][wB[0]][wB[1]]
+                blocks.append((S2w, part, pairs, offset, start))
+            if BLOCK_ORDER == "size":       # the largest block first (see BLOCK_ORDER)
+                blocks.sort(key=lambda b: -b[4])
+            for S2w, part, pairs, offset, start in blocks:
+                cache_audit.set_phase(f"weak S2w {S2w}{'' if hamiltonian else ' (S only)'}")
                 if mon:
                     mon.stage(f"S2w {S2w}: setup, {len(pairs)} weak sector pairs, dimension {start}")
                 if self.projected:
                     self._compute_projected(part, pairs, offset, out, orders, hamiltonian, n_core,
                                             int_sets if hamiltonian else None, strong_table if hamiltonian and n_core is not None else None,
                                             S2w, t, mon)
+                    _release_block_caches(mon, S2w)
                     continue
                 V = {}
                 for P, key, (wA, wB), c, xA, xB in part:
@@ -385,6 +722,7 @@ class BridgeAssembly(object):
                 weak = V = None
                 if mon:
                     mon.stage(f"S2w {S2w}: products with V, released")
+                _release_block_caches(mon, S2w)
             return out
         import bridge_parallel
         if bridge_parallel.workers() > 1:

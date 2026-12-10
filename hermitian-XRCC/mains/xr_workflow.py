@@ -199,7 +199,14 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                            selected CI spaces "first", and the selected spaces extended by strong_split.split_closure):
                            hummr is initialized with the sectors needed to split the states by the occupation of the K
                            strong orbitals (strong_split.required_sectors, not part of the XR basis), and the rotated
-                           final states are split (strong_split.py; their weights are printed)
+                           final states are split (strong_split.py; their weights are printed).
+                           TODO (automated K choice, also the overlap-screen choice of n2_activation/tools/yh_k.py):
+                           take K = 1 when the K = 0 lowest eigenvalue of S2^[2] is below a target-dependent threshold,
+                           roughly 0.5 for micro-Hartree and roughly 0.25 for milli-Hartree precision (see
+                           overlap_min_eigval).  Not done yet, because it increases the computational cost a lot and has
+                           not been tested enough yet.  It would need a restart anyway: the criterion is only known
+                           after the K = 0 run, and at the higher K the series might already be converged at a lower
+                           order (e.g. at XR[0]), so the order has to be chosen again from the K = 1 series
     bridge_sigma_thresh:   the threshold of bridge_strong="auto".  Be2 (XR[2] vs FCI in results_xr_order_states.tex):
                            XR[2] deviates by more than about 50 uEh below about 3.4 A, where the largest sigma is 0.80
                            (6-31G), 0.91 (cc-pVDZ) and 0.97 (cc-pVTZ); 0.9 takes the bridge from 3.5 A (cc-pVDZ), 4.2 A
@@ -257,8 +264,9 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                            during the weak terms of the bridge (S, H_weak), emptied afterwards: they are evaluated once
                            per weak spin S_w with the same densities and integrals (Cu2+/water 2.50 A K1: 4414 of 5743
                            kernel calls, 1964 of 2563 s repeated a contraction of an earlier S_w); identical results;
-                           0: off.  None (default): a third of the bridge's memory budget B, and the caches of the XR
-                           builds of the weak terms get the other two thirds (as apply_memory_budget splits them)
+                           0: off.  None (default): from the tiers of the bridge's memory budget B (budget_tiers):
+                           a third of the split part and a third of the extra beyond it; the caches of the XR builds
+                           of the weak terms get the rest (as apply_memory_budget splits them)
     kernel_memo_gb:        the same memo for all other streamed XR evaluations (solver, final XR[0..2] without the
                            bridge); default off: there the pre-contraction caches already serve the repeats (Cu2+/water
                            2.50 A K0: 8 of 635 kernel calls, 0.2 of 84 s).  XR_KERNEL_MEMO_GB overrides both
@@ -370,7 +378,10 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                            contractions with the integrals are evaluated on demand, see hummr_dens/streamed.py
     memory_budget:         bytes for the cached intermediates of every XR Hamiltonian build ("auto" or ("auto", node
                            memory[, fraction]): as large as the node memory allows, None: 8 GB), see
-                           get_xr_result_spin_adapt.resolve_memory_budget
+                           get_xr_result_spin_adapt.resolve_memory_budget; split in tiers (budget_tiers): up to 20 GB
+                           all caches as before, the next 8 GB hummr's per-call limit, then all caches up to 40 GB, the
+                           rest to the pre-contraction caches, the explicit densities in RAM (beyond: file-backed,
+                           hummr_dens/explicit_store.py) and the bridge's kernel memo
     max_states_per_sector: maximum number of states per sector during the solver iterations
     pool_order:            "given", "cipsi" or "residual": the remaining pool is reordered after every solve by the
                            first-order (Epstein-Nesbet, "cipsi", or residual only, "residual") importance from the
@@ -404,7 +415,18 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                            every sector keeps one state (get_xr_result_spin_adapt.overlap_truncation); XR[0] is always
                            evaluated in the complete optimized state space.  A nearly singular or indefinite S2^[n]
                            makes XR[n] erratic (poles, spurious roots); in Be2 6-31G/cc-pVDZ, XR[1] is smooth for a
-                           lowest eigenvalue above about 0.15.  None: no truncation
+                           lowest eigenvalue above about 0.15.  None: no truncation.
+                           Note (borylene N2 path, enlarged sectors, 2026-11-30): a lowest eigenvalue of S2^[2] of roughly
+                           0.5 and below seems to need the bridge treatment (K = 1) for micro-Hartree precision, and
+                           roughly 0.25 is the threshold for milli-Hartree precision (a converged series of the lowest
+                           eigenvalue is not enough).  At 0.27 - 0.30, K = 0 XR[1]/XR[2] fell up to 0.76 mEh below FCI
+                           although the lowest eigenvalue was converged from order 2 to 3 (7 singlet a 0.297 -> 0.284, 7 triplet a 0.267 -> 0.266), and
+                           neither larger state spaces (filter 1e-13, 2.5x the product states) nor more sectors (all
+                           charges -3 ... 3) changed it, while K = 1 did (7 singlet a triplet XR[2] -576 -> +2.5 uEh,
+                           7 triplet a -758 -> +2.2); the accurate TS2_3 a has 0.64 (+1.2 uEh).  Around 0.4 the K = 0
+                           error is smaller but still tens of uEh: 3 a and TS3_4 a (0.425, 0.427) -74.5 / -72.7 uEh,
+                           with K = 1 +2.1 / +2.2 uEh.  The truncation here does not cure this (nothing is removed
+                           above overlap_min_eigval).  See the TODO in bridge_strong
     overlap_max_weight:    states with a larger weight are never removed by the truncation (the largest
                            dens_filter_thresh_solver effectively used)
     overlap_reoptimize:    after a truncation, the states are reoptimized (Davidson sweeps, use_davidson only, starting
@@ -933,15 +955,23 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         # the bridge's memory budget B (the stages run one after the other, each within B): in the weak terms a
         # third for the kernel memo (bridge_kernel_memo_gb) and the rest for the caches of the XR builds; the mixed
         # terms split B themselves (MixedEvaluator)
-        from get_xr_result_spin_adapt import resolve_memory_budget
+        # (tiers, get_xr_result_spin_adapt.budget_tiers: the per-call limit of hummr first, then the split part, of
+        #  which the memo gets a third, then the extra, half to the memo and half to the pre-contraction caches)
+        from get_xr_result_spin_adapt import resolve_memory_budget, budget_tiers, TieredBudget
         fb = int(np.argmax([hummr_b[f].xr_n_mo for f in range(n_frag)]))
         budget = resolve_memory_budget(memory_budget, hummr_b[fb].xr_n_mo, n_act_f[fb], 2, weak_bases[fb].states())
+        tiers = budget_tiers(budget)
         bridge_memo = memo_bytes(bridge_kernel_memo_gb) if (bridge_kernel_memo_gb is not None or memo_env is not None) \
-            else budget / 3
+            else tiers["prop"] / 3 + tiers["extra"] / 3
         bridge_memo = max(bridge_memo, memo_bytes(kernel_memo_gb))
-        weak_budget = max(budget - bridge_memo, budget / 4)
-        print(f"bridge memory budget {budget / 1e9:.2f} GB: kernel memo {bridge_memo / 1e9:.2f} GB, caches of the weak "
-              f"XR builds {weak_budget / 1e9:.2f} GB; the mixed terms split the whole budget", flush=True)
+        weak_prop = max(tiers["prop"] + tiers["extra"] - bridge_memo, tiers["prop"] / 4)
+        weak_budget = TieredBudget(tiers["ket"], min(weak_prop, 2 / 3 * tiers["prop"]),
+                                   max(weak_prop - 2 / 3 * tiers["prop"], 0.0))
+        ket_txt = f"{tiers['ket'] / 1e9:.2f} GB" if tiers["ket"] else "of its density cache"
+        print(f"bridge memory budget {budget / 1e9:.2f} GB: hummr per-call limit {ket_txt}, "
+              f"kernel memo {bridge_memo / 1e9:.2f} GB, caches of the weak XR builds "
+              f"{(weak_budget - tiers['ket']) / 1e9:.2f} GB (of them extra for the pre-contraction caches and the "
+              f"explicit densities {weak_budget.tiers['extra'] / 1e9:.2f} GB); the mixed terms split the whole budget", flush=True)
 
         def weak_densities(frag, xr_level):
             return build_frag_densities(dens_builder, bridge_names[frag], weak_bases[frag].states(), xr_level, BeN[frag].n_elec_ref,
@@ -1025,6 +1055,11 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
             for f in uniq:
                 release_xr_caches(hummr_b[f], budget)
             t_mixed = time.time()
+            try:
+                from hummr_dens import cache_audit
+                cache_audit.set_phase("mixed")
+            except ImportError:
+                pass
             for assembly, run_ints, run_sigma, orders in assemblies:
                 M_act, G_act = active_integrals(run_ints, n_core_x_f, n_act_f)
                 mixed = MixedEvaluator(assembly, [WeakOperators(hummr_b[frag], weak_bases[frag], n_val_f[frag]) for frag in range(n_frag)],

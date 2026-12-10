@@ -257,6 +257,10 @@ def scale_budgets(factor):
         pass
     try:
         from hummr_dens import streamed
+        ket = streamed.KET_SIDE_BYTES
+        if ket:
+            streamed.set_ket_side_limit(ket * factor)    # (the per-call limit of hummr: each worker its share)
+            undo.append(lambda: streamed.set_ket_side_limit(ket))
         memo = streamed.KERNEL_MEMO_BYTES
         if memo:
             streamed.set_kernel_memo_limit(memo * factor)

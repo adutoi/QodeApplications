@@ -50,11 +50,21 @@ def rss():
 _last_free = [0]     # the free arena bytes right after the last trim
 _last_check = [-1e30]
 
+# diagnostics: callables run from trim() (i.e. between the transitions of XR_term.dimer_matrix) at most every
+# interval seconds each, [interval, fn, last time] (bridge_assembly XR_BRIDGE_BIGARRAYS_EVERY)
+PERIODIC = []
+
 def trim(min_free=TRIM_MIN_FREE):
     """malloc_trim(0) if the free bytes in the arenas exceed min_free and have grown by more than min_free since the
     last trim; returns the bytes of RSS released.  (glibc gives the free pages back with madvise, but they stay
     counted as free arena memory in mallinfo2, so after one trim the plain test fordblks > min_free stayed true and
     every later call trimmed again: 3648 calls, 53 s in the weak bridge terms of Cu2+/water 2.50 A K1.)"""
+    if PERIODIC:
+        t = time.monotonic()
+        for entry in PERIODIC:
+            if t - entry[2] >= entry[0]:
+                entry[2] = t
+                entry[1]()
     if _libc is None or not TRIM:
         return 0
     now = time.monotonic()

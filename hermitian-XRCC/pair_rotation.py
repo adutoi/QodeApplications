@@ -155,7 +155,7 @@ class StateRotation(object):
         E_pq, factor 1) with kappa, a sigma build instead of the CSF matrix of K"""
         if self._channel.get((chg, mult)) is None:
             dim = V.shape[0]
-            dens = self.fragment.density_sector(1, 1, 0, (chg, mult), (chg, mult), [np.eye(dim)[0]], [V[:, 0]])
+            dens = self.fragment.density_sector(1, 1, 0, (chg, mult), (chg, mult), [np.eye(1, dim)[0]], [V[:, 0]])   # (one unit row, not the (dim, dim) identity)
             rank0 = [ch for ch in dens if ch[2] == 0]
             if len(rank0) != 1:
                 raise RuntimeError(f"expected one rank-0 ca channel for sector {(chg, mult)}, found {len(rank0)}")

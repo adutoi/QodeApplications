@@ -46,6 +46,12 @@ from sympy import Rational
 from sympy.physics.quantum.cg import CG
 
 
+def _unit_rows(dim, idx):
+    """the unit CSF vectors e_i (i in idx) as rows, without the dense (dim, dim) identity (98010 CSFs: 77 GB)"""
+    E = np.zeros((len(idx), dim)); E[np.arange(len(idx)), idx] = 1.0
+    return E
+
+
 @lru_cache(maxsize=None)
 def clebsch_gordan(twoj1, twom1, twoj2, twom2, twoJ, twoM):
     h = lambda x: Rational(x, 2)
@@ -140,7 +146,7 @@ class StrongSplit(object):
         from bra <- ket, found from a density with a single unit bra (cheap)"""
         key = (n_a, bra, ket)
         if key not in self._channels:
-            dens = self.fragment.density_sector(0, n_a, 0, bra, ket, [np.eye(self.dim(*bra))[0]],
+            dens = self.fragment.density_sector(0, n_a, 0, bra, ket, [_unit_rows(self.dim(*bra), [0])[0]],
                                                 [np.asarray(ket_vec, dtype=float)])
             chans = [ch for ch in dens if want(ch)]
             if len(chans) != 1:
@@ -191,7 +197,7 @@ class StrongSplit(object):
             e_s = np.zeros(self.n_act); e_s[s] = 1.0
             rho = self._apply(1, (chg + 1, mult_w), (chg, mult), vecs, e_s, lambda ch: True)[:, idx].T   # (bra, state)
             if self.check:
-                bras = list(np.eye(self.dim(chg + 1, mult_w))[idx])
+                bras = list(_unit_rows(self.dim(chg + 1, mult_w), idx))
                 dens = self.fragment.density_sector(0, 1, 0, (chg + 1, mult_w), (chg, mult), bras, list(vecs))
                 ref = np.asarray(next(iter(dens.values())))[:, :, s]
                 print(f"XR_SPLIT_CHECK a_{s} {(chg + 1, mult_w)} <- {(chg, mult)}: max |diff| "
@@ -210,7 +216,7 @@ class StrongSplit(object):
                 E_ss = np.zeros((self.n_act, self.n_act)); E_ss[s, s] = 1.0
                 aa = self._apply(2, (chg + 2, mult), (chg, mult), vecs, E_ss, lambda ch: ch[2] == 0)[:, idx]  # (state, bra)
                 if self.check:
-                    bras = list(np.eye(self.dim(chg + 2, mult))[idx])
+                    bras = list(_unit_rows(self.dim(chg + 2, mult), idx))
                     dens = self.fragment.density_sector(0, 2, 0, (chg + 2, mult), (chg, mult), bras, list(vecs))
                     ref = [np.asarray(r) for ch, r in dens.items() if ch[2] == 0][0][:, :, s, s].T
                     print(f"XR_SPLIT_CHECK aa_{s}{s} {(chg + 2, mult)} <- {(chg, mult)}: max |diff| "

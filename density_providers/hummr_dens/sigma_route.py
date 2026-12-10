@@ -48,6 +48,7 @@ XR_SIGMA_ROUTE=0 switches it off (kernel route as before); XR_SIGMA_CHECK=1 comp
 
 import os
 import time
+from collections import OrderedDict
 
 import numpy as np
 import opt_einsum as oe
@@ -73,6 +74,16 @@ def _env_bytes(name):
 OPEN_CHUNK_BYTES = _env_bytes("XR_SIGMA_CHUNK_BYTES") or 4e9         # ket-side bytes of one open contraction
 V_CACHE_BYTES = _env_bytes("XR_SIGMA_CACHE_BYTES") or 4e9            # cached v_b vectors
 EXT_CACHE_BYTES = _env_bytes("XR_SIGMA_EXT_CACHE_BYTES") or 8e9      # density cache of the extended engine
+# the cache of the open-index route (_rest: short densities and the pieces of the factorization), least recently used
+# dropped above its limit (SIGMA_PART of the budget, else REST_CACHE_BYTES).  Before, it was only cleared at 4096
+# entries: the triplet [Fe(tpy)(CN)3]- K=1 (A sectors up to 287 states) grew by tens of GB within one weak block, and its
+# keys (id of the vectors) are never requested again after the block (released by the bridge, clear_rest)
+REST_CACHE_BYTES = _env_bytes("XR_SIGMA_REST_BYTES") or 4e9
+REST_STATS = {"hits": 0, "stored": 0, "dropped": 0, "GB stored": 0.0}
+import atexit
+atexit.register(lambda: REST_STATS["stored"] and print(f"SIGMA OPEN-INDEX CACHE at exit: {REST_STATS['stored']} stored "
+                                                      f"({REST_STATS['GB stored']:.2f} GB), {REST_STATS['hits']} hits, "
+                                                      f"{REST_STATS['dropped']} dropped", flush=True))
 # the commutator term of cccaaa from the explicit ccaa density (restr_ca 1) of the sector pair and a GEMM, instead of
 # hummr's kernel with the free axis X of U (naphthalene XR[2]: 57 s with the kernel)
 COMM_EXPLICIT = os.environ.get("XR_SIGMA_COMM_EXPLICIT", "1") == "1"
@@ -212,7 +223,8 @@ class SigmaRoute:
         self._v_bytes = 0
         self._emb = {}          # (sector, swapped / "bra"/"ket", id) -> embedded vectors
         self._v3, self._v3_bytes = {}, 0     # open-index route: sigma vectors of the V group (LRU)
-        self._rest = {}         # open-index route: short densities and the pieces of the factorization
+        self._rest = OrderedDict()   # open-index route: short densities and the pieces of the factorization (LRU)
+        self._rest_bytes = 0
 
     # ---------------------------------------------------------------------------------------- memory limits
     def _limit(self, env, fraction, default):
@@ -240,6 +252,37 @@ class SigmaRoute:
     def _j_cache(self):
         """density cache limit of every J engine (half of its share of SIGMA_PART / J_ENGINES)"""
         return self._limit("XR_SIGMA_J_CACHE_BYTES", SIGMA_PART / (2 * J_ENGINES), J_CACHE_BYTES)
+
+    @property
+    def _rest_cache(self):
+        return self._limit("XR_SIGMA_REST_BYTES", SIGMA_PART, REST_CACHE_BYTES)
+
+    def _rest_get(self, key):
+        value = self._rest.get(key)
+        if value is not None:
+            self._rest.move_to_end(key)
+            REST_STATS["hits"] += 1
+        return value
+
+    def _rest_put(self, key, value):
+        """value (a dict of arrays) cached under key within _rest_cache (least recently used dropped); returns value"""
+        nbytes = sum(np.asarray(v).nbytes for v in value.values())
+        self._rest[key] = (value, nbytes)
+        self._rest_bytes += nbytes
+        REST_STATS["stored"] += 1
+        REST_STATS["GB stored"] += nbytes / 1e9
+        while self._rest and self._rest_bytes > self._rest_cache:
+            _, (_, nb) = self._rest.popitem(last=False)
+            self._rest_bytes -= nb
+            REST_STATS["dropped"] += 1
+        return value
+
+    def clear_rest(self):
+        """drops the open-index cache (bytes freed)"""
+        n = self._rest_bytes
+        self._rest.clear()
+        self._rest_bytes = 0
+        return n
 
     def apply_limits(self):
         """the current limits on the existing extended and J engines of the fragment and on the v_b caches (after a
@@ -562,15 +605,17 @@ class SigmaRoute:
     def _rest_density(self, nc, na, adjoint, bra_sector, ket_sector, bra_vecs, ket_vecs, swapped):
         """the stretched densities of a short string between b and k (fragment's own engine), all channels, cached"""
         key = ("rest", nc, na, adjoint, bra_sector, ket_sector, id(bra_vecs), id(ket_vecs))
-        if key not in self._rest:
-            frag = self.p.fragment
-            if not adjoint:
-                d = frag.density_sector(nc, na, 0, bra_sector, ket_sector, bra_vecs, ket_vecs)
-                self._rest[key] = {ch: np.asarray(v) for ch, v in d.items()}
-            else:
-                d = frag.density_sector(nc, na, 0, ket_sector, bra_sector, ket_vecs, bra_vecs)
-                self._rest[key] = {(ch[1], ch[0]) + tuple(ch[2:]): np.swapaxes(np.asarray(v), 0, 1) for ch, v in d.items()}
-        return self._rest[key]
+        hit = self._rest_get(key)
+        if hit is not None:
+            return hit[0]
+        frag = self.p.fragment
+        if not adjoint:
+            d = frag.density_sector(nc, na, 0, bra_sector, ket_sector, bra_vecs, ket_vecs)
+            value = {ch: np.asarray(v) for ch, v in d.items()}
+        else:
+            d = frag.density_sector(nc, na, 0, ket_sector, bra_sector, ket_vecs, bra_vecs)
+            value = {(ch[1], ch[0]) + tuple(ch[2:]): np.swapaxes(np.asarray(v), 0, 1) for ch, v in d.items()}
+        return self._rest_put(key, value)
 
     def _open_index(self, name, chg_pair, channel, W, free, bra_vecs, ket_vecs, swapped):
         """
@@ -617,11 +662,13 @@ class SigmaRoute:
             XXtype = items[0][0][:3]
             dkey = ("pieces", vgroup, bra_sector, ket_sector, id(bra_vecs), id(ket_vecs), chg_J, tuple(seq), chg_src, mJ,
                     XV, XXtype, whash)
-            if dkey not in self._rest:
-                self._rest[dkey] = self._open_pieces(eng, maps, vgroup, (chg_J, mJ), XV, XXtype, W, vs, bra_sector,
+            hit = self._rest_get(dkey)
+            if hit is not None:
+                dens = hit[0]
+            else:
+                dens = self._rest_put(dkey, self._open_pieces(eng, maps, vgroup, (chg_J, mJ), XV, XXtype, W, vs, bra_sector,
                                                      ket_sector, bra_vecs, ket_vecs, vkey=("v", vgroup, chg_J, tuple(seq),
-                                                                                          chg_src, mJ, XV, whash))
-            dens = self._rest[dkey]
+                                                                                          chg_src, mJ, XV, whash)))
             for XX, F in items:
                 adj2, nc2, na2, sl2, r2, p2 = XX
                 if vgroup == 1:
@@ -652,8 +699,6 @@ class SigmaRoute:
         bt = BY_TYPE.setdefault((name, len(xs), vgroup), [0, 0.0])
         bt[0] += 1
         bt[1] += time.time() - t_all
-        if len(self._rest) > 4096:
-            self._rest.clear()
         return result
 
     def _v_open(self, eng, maps, vgroup, J, XV, W, vs, trial_sector, trial_states, i0, i1, key, cache):

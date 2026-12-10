@@ -156,6 +156,8 @@ def memory_report(stage, fragments=(), trim=False):
     try:
         from hummr_dens.streamed import INSTANCES
         parts.append(f"explicit densities {sum(p.cache_bytes() for p in list(INSTANCES)) / GB:.2f} GB")
+        from hummr_dens import explicit_store
+        parts.append(explicit_store.summary())
     except ImportError:
         pass
     import heap
@@ -188,6 +190,8 @@ def resolve_memory_budget(memory_budget, n_mo, n_act, xr_level, states, n_frag=2
     """
     if memory_budget is None:
         return DEFAULT_MEMORY_BUDGET
+    if isinstance(memory_budget, TieredBudget):
+        return memory_budget
     if memory_budget == "auto" or (isinstance(memory_budget, tuple) and memory_budget[0] == "auto"):
         spec = memory_budget if isinstance(memory_budget, tuple) else ("auto",)
         fraction = spec[2] if len(spec) > 2 else 0.85
@@ -199,6 +203,35 @@ def resolve_memory_budget(memory_budget, n_mo, n_act, xr_level, states, n_frag=2
         estimate = estimate_xr_memory(n_mo, n_act, xr_level, states, n_frag)
         return max(fraction * node_memory - others - estimate, 0.0)
     return float(memory_budget)
+
+# Tiers of a budget B (2026-12-07): up to TIER_BASE_BYTES all limited caches and transients share B as budget_shares
+# splits it (as before); the next KET_SIDE_MAX_BYTES go to hummr's per-call limit (streamed.set_ket_side_limit, the
+# ket chunks of one contraction, before always the engine's density cache limit, ~1 GB at 20 GB, 3.5-4x slower for
+# the 4-operator contractions of the Fe(tpy)(CN)3 triplet); then all shares grow together up to TIER_GROWTH x the base;
+# the rest ("extra") goes only to the stores that pay off ever more for large systems: half to the pre-contraction
+# caches (large : small = 2 : 1), half to the explicit densities kept in RAM (explicit_store) and, in the bridge, a
+# third of it to the kernel memo first (all of them spill to disk or recompute beyond their limits).  The explicit
+# densities (types with < 4 operators, the bridge's extra densities; data, not a cache, before uncounted) keep
+# EXPLICIT_RAM_FRACTION x min(B, base) + their part of the extra in RAM, the rest file-backed (explicit_store.py).
+TIER_BASE_BYTES = float(os.environ.get("XR_TIER_BASE_BYTES") or 20e9)
+KET_SIDE_MAX_BYTES = float(os.environ.get("XR_KET_SIDE_MAX_BYTES") or 8e9)
+TIER_GROWTH = float(os.environ.get("XR_TIER_GROWTH") or 2.0)
+EXPLICIT_RAM_FRACTION = 0.5
+
+def budget_tiers(memory_budget):
+    """{"B", "ket" (hummr's per-call limit, 0: its density cache limit), "prop" (split by budget_shares), "extra"
+    (pre-contraction caches only)} of the budget B, see TIER_BASE_BYTES"""
+    B = float(memory_budget)
+    ket = min(max(B - TIER_BASE_BYTES, 0.0), KET_SIDE_MAX_BYTES)
+    prop = min(B - ket, TIER_GROWTH * TIER_BASE_BYTES)
+    return {"B": B, "ket": ket, "prop": prop, "extra": B - ket - prop}
+
+class TieredBudget(float):
+    """a budget (its value: the sum) with given tiers (budget_tiers), e.g. the share of the bridge's weak builds"""
+    def __new__(cls, ket, prop, extra):
+        obj = float.__new__(cls, ket + prop + extra)
+        obj.tiers = {"B": ket + prop + extra, "ket": ket, "prop": prop, "extra": extra}
+        return obj
 
 PRECONTRACT_LARGE_FRACTION = 1 / 8
 PRECONTRACT_SMALL_FRACTION = 1 / 16
@@ -245,18 +278,30 @@ def apply_memory_budget(memory_budget, n_frag=2, n_engines=None):
     density provider, from the split of budget_shares (all limited caches and transients within B; n_engines: the
     distinct hummr engines, default n_frag).
     """
-    shares = budget_shares(memory_budget, n_frag, n_engines)
+    tiers = memory_budget.tiers if isinstance(memory_budget, TieredBudget) else budget_tiers(memory_budget)
+    shares = budget_shares(tiers["prop"], n_frag, n_engines)
+    shares["precontract large"] += 1 / 3 * tiers["extra"]
+    shares["precontract small"] += 1 / 6 * tiers["extra"]
+    shares["explicit RAM"] = EXPLICIT_RAM_FRACTION * min(tiers["B"], TIER_BASE_BYTES) + tiers["extra"] / 2
+    from hummr_dens import explicit_store
+    if os.environ.get("XR_EXPLICIT_RAM_BYTES") is None:
+        explicit_store.set_ram_limit(shares["explicit RAM"])
     precontract_module.set_large_cache_limit(shares["precontract large"])
     precontract_module.set_small_cache_limit(shares["precontract small"])
+    from hummr_dens import streamed as streamed_module
+    streamed_module.set_ket_side_limit(tiers["ket"] or None)
     # (the transient bytes of one sector block: larger ones are evaluated in state chunks, see state_window.py)
     import state_window
     threshold = state_window.threshold_for_budget(shares["B"])
     state_window.set_chunk_bytes(threshold)
-    key = (round(shares["B"]), shares["n_engines"], n_frag)
+    key = (round(tiers["B"]), round(tiers["extra"]), shares["n_engines"], n_frag)
     if key not in _BUDGET_PRINTED:
         _BUDGET_PRINTED.add(key)
         gb = lambda x: f"{x / 1e9:.2f}"
-        print(f"memory budget {gb(shares['B'])} GB: precontract {gb(shares['precontract large'])} + "
+        print(f"memory budget {gb(tiers['B'])} GB (hummr per-call limit "
+              f"{gb(tiers['ket']) + ' GB' if tiers['ket'] else 'of its density cache'}, split {gb(tiers['prop'])} GB, "
+              f"extra for the pre-contraction caches and explicit densities {gb(tiers['extra'])} GB; explicit "
+              f"densities in RAM up to {gb(explicit_store.RAM_LIMIT or 0)} GB): precontract {gb(shares['precontract large'])} + "
               f"{gb(shares['precontract small'])} GB, {shares['n_engines']} hummr engine(s) of {gb(shares['M'])} GB "
               f"(densities and op lists half each), {n_frag} density providers of {gb(shares['P'])} GB "
               f"({gb(shares['providers'])} GB in total for their caches, transient chunks and sigma routes); "

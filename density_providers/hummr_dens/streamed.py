@@ -323,6 +323,7 @@ def kernel_memo_summary():
 
 from hummr_dens import fast_np
 from hummr_dens import sigma_route
+from hummr_dens import cache_audit
 
 from dens_util import adjoint_name
 from spin_tensors import reversal, cg2
@@ -343,6 +344,22 @@ ENGINE_DENSITY_FRACTION = 0.5
 def engine_limit(M):
     """the density cache limit (bytes) of a hummr engine with the share M (densities + shared op lists)"""
     return int(ENGINE_DENSITY_FRACTION * M)
+# the byte limit of the engine of one hummr contraction call (its ket chunks, CIManager::ketSideLimit), a transient:
+# None follows the engine's density cache limit (before 2026-12-07 always; with budgets of ~20 GB about 1 GB, which
+# split the 4-operator contractions of the Fe(tpy)(CN)3 triplet into chunks of 1-10 kets, 3.5-4x slower); set by
+# get_xr_result_spin_adapt.budget_tiers from the budget (HUMMR_KET_SIDE_LIMIT overrides it in hummr)
+KET_SIDE_BYTES = None
+
+def _apply_ket_side(engine):
+    if engine is not None and hasattr(engine, "set_ket_side_limit"):
+        engine.set_ket_side_limit(0 if KET_SIDE_BYTES is None else int(KET_SIDE_BYTES))
+
+def set_ket_side_limit(n_bytes):
+    """the per-call limit of hummr's contractions for all providers (None: their density cache limit)"""
+    global KET_SIDE_BYTES
+    KET_SIDE_BYTES = None if not n_bytes else float(n_bytes)
+    for p in list(INSTANCES):
+        _apply_ket_side(getattr(getattr(p, "fragment", None), "_engine", None))
 # _chunked: the results kept for the other channels (_chunk_memo), CHUNK_MEMO_FRACTION of the provider cache (before:
 # up to the whole provider cache)
 CHUNK_MEMO_FRACTION = 0.25
@@ -507,6 +524,7 @@ class StreamedDensities:
         self.memory_budget = None if memory_budget is None else memory_budget / 2
         if memory_budget is not None:
             fragment._engine.set_density_cache_limit(engine_limit(self.memory_budget))
+        _apply_ket_side(fragment._engine)
         self._cache, self._cache_bytes = OrderedDict(), 0
         self._built = set()                           # keys of _native built so far (rebuild statistics)
         self._spilled, self._spill_sizes = {}, {}     # key -> file of the density spill (see SPILL_DIR)
@@ -1185,6 +1203,7 @@ class StreamedDensities:
             hit = _kernel_memo_get((id(self), key))
             if hit is not None:
                 result, dt = hit
+                cache_audit.hit("kernel", (id(self), key))
                 KERNEL_MEMO_STATS["hits"] += 1
                 KERNEL_MEMO_STATS["saved s"] += dt
                 _count(self, "kernel_memo_hits")
@@ -1192,6 +1211,8 @@ class StreamedDensities:
                     _kernel_stat((id(self),) + key, 0.0, memo=True)
                 return np.array(np.transpose(result, perm))    # (the callers own their results, e.g. scale them in place)
         result = self._kernel_impl(name, chg_pair, channel, swapped, tensor, slot_axis, restrict)
+        if key is not None:
+            cache_audit.compute("kernel", (id(self), key), result.nbytes)
         if timed:
             dt = time.perf_counter() - t0
             if KERNEL_STATS is not None:
@@ -1321,6 +1342,7 @@ class StreamedDensities:
         for cache in (self._cache, self._reuse_cache):
             if key in cache:
                 cache.move_to_end(key)
+                cache_audit.hit("native", (id(self), key))
                 return cache[key]
         import time
         t0 = time.perf_counter()
@@ -1329,6 +1351,7 @@ class StreamedDensities:
             with open(self._spilled[key], "rb") as f:
                 data = pickle.load(f)
             NATIVE_STATS["reads"] += 1
+            cache_audit.hit("native", (id(self), key))
             NATIVE_STATS["read s"] += time.perf_counter() - t0
         else:
             bra, ket = (self.ket, self.bra) if swapped else (self.bra, self.ket)
@@ -1346,6 +1369,7 @@ class StreamedDensities:
                 NATIVE_STATS["rebuilds"] += 1
                 NATIVE_STATS["rebuild s"] += dt
             self._built.add(key)
+            cache_audit.compute("native", (id(self), key), sum(array.nbytes for array in data.values()))
         n_bytes = sum(array.nbytes for array in data.values())
         if reuse:
             self._reuse_cache[key] = data

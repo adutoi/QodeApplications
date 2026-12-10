@@ -24,6 +24,7 @@ from qode.math.tensornet     import evaluate, raw, tl_tensor
 from diagrams.build_diagram  import resolve_density
 import state_window
 from hummr_dens.streamed     import StreamedDensityType
+from hummr_dens              import cache_audit
 
 # pre-contracted intermediates with at most this many orbital indices (besides the bra and ket state indices) are
 # cached for the lifetime of the precontract object; larger ones (only a few XR[2] dimer terms) are kept in an LRU
@@ -145,12 +146,45 @@ if PRECON_STATS:
         for k, v in sorted(_stats.items(), key=lambda kv: -kv[1][4])[:40]:
             print(f"  {k}: {v[0]} {v[1]} {v[2]/1e9:.2f} {v[3]/1e9:.2f} {v[4]:.1f} {v[5]:.1f} {v[6]}")
 
+import itertools as _itertools
+import weakref
+_uids = _itertools.count()
+FORGET_STATS = {"storages": 0, "entries": 0, "bytes": 0}
+
+def _forget_storage(storage):
+    """drops the entries of storage (of a cached_if_small that no longer exists) from the shared caches"""
+    global _small_bytes
+    n = len(storage)
+    if n == 0:
+        return
+    keys_large = [k for k, v in _large.items() if v[0] is storage]
+    keys_small = [k for k, v in _small.items() if v[0] is storage]
+    n_bytes = 0
+    for key in keys_large:
+        n_bytes += _large[key][1]
+        _remove_large(key)
+    for key in keys_small:
+        _, nb, _, _ = _small.pop(key)
+        _small_bytes -= nb
+        n_bytes += nb
+    storage.clear()
+    FORGET_STATS["storages"] += 1
+    FORGET_STATS["entries"] += n
+    FORGET_STATS["bytes"] += n_bytes
+
 class cached_if_small(object):
     def __init__(self, rule, owner=None, fragment=None, label=None):
         self.label = label
         self.rule = rule
         self.storage = {}
         self.owner, self.fragment = owner, fragment
+        self.uid = next(_uids)    # (cache_audit: ids of freed storages are reused)
+        # the shared LRU caches (_small, _large) refer to the storage, not to this object: once this object (with the
+        # precontract object it belongs to) is gone, nobody can request its intermediates again, and its entries are
+        # dropped from the shared caches (before, they stayed until the LRU pushed them out, and with them the whole
+        # storage, all intermediates up to SMALL_UNBOUNDED_BYTES included: the bridge builds new precontract objects
+        # for every weak spin S_w, none of whose intermediates a later S_w uses, see cache_audit)
+        weakref.finalize(self, _forget_storage, self.storage)
     def __call__(self, *indices):
         global _large_bytes, _small_bytes, _unbounded_bytes, _unbounded_count
         # (with a state window on the fragment, its results are those of the window's bra states: stored under the
@@ -163,10 +197,14 @@ class cached_if_small(object):
                 _large.move_to_end(key)
             elif key in _small:
                 _small.move_to_end(key)
+            cache_audit.hit("precontract", (self.uid, skey))
             return self.storage[skey]
         if PRECON_STATS:
             t0 = _time.time()
         result = self.rule(*indices)
+        if cache_audit.ON:
+            cache_audit.compute("precontract", (self.uid, skey),
+                                0 if result is None else 8 * int(numpy.prod(result.shape)))
         if PRECON_STATS and result is not None:
             dt, nb = _time.time() - t0, 8 * int(numpy.prod(result.shape))
             k = (self.label, self.fragment, len(result.shape) - 2)

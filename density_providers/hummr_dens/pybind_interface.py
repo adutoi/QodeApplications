@@ -301,6 +301,23 @@ def wrap_dens_and_build_transpose(dens_inp, n_core=0, n_mo=None, overlaps=None, 
              if keep_active else None
     dens_np = embed_frozen_core(dens_cg, n_core, n_mo, overlaps, consume=True)
     del dens_cg
+    # (in RAM within explicit_store.RAM_LIMIT, beyond it file-backed; the active densities refer to the same arrays)
+    from hummr_dens import explicit_store
+    placed = {}
+    for by_chg in dens_np.values():
+        for by_channel in by_chg.values():
+            for channel, x in by_channel.items():
+                if isinstance(x, np.ndarray):
+                    y = explicit_store.place(x)
+                    placed[id(x)] = y
+                    by_channel[channel] = y
+    if keep_active and n_core == 0:
+        for by_chg in active.values():
+            for by_channel in by_chg.values():
+                for channel, x in by_channel.items():
+                    if id(x) in placed:
+                        by_channel[channel] = placed[id(x)]
+    del placed
     if keep_active and n_core > 0:
         # the active densities as views of the embedded ones (the core terms only enter the blocks with a core
         # index), instead of a second copy (Be2 cc-pVTZ bridge: about 5 GB of explicit cca/caa of the weak bases)
