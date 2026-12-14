@@ -555,6 +555,14 @@ def _digest(a):
 
 _mixed_counts = {}
 
+def _place_group(G, pool):
+    """G in RAM within pool's limit, else file-backed (explicit_store.place_in); in RAM without hummr_dens"""
+    try:
+        from hummr_dens import explicit_store
+    except ImportError:
+        return G
+    return explicit_store.place_in(G, pool, tag="g")
+
 def _count(name, *values):
     v = _mixed_counts.setdefault(name, [0.0] * len(values))
     for i, x in enumerate(values):
@@ -663,6 +671,20 @@ class MixedEvaluator(object):
         if "XR_MIXED_HELD_GB" in os.environ:
             held_bytes = float(os.environ["XR_MIXED_HELD_GB"]) * 1e9
         self.held_bytes = held_bytes
+        # y_bytes (default B/8): the Y of one quad (the dense (pair, m) entries of its bra x ket key pairs, before the
+        #   projection) is formed for parts of its pairs at most this large (_pair_chunks); it was not budgeted:
+        #   [Cu(hfac)2]-nitroxide row-3 298 K K1, one (A, B) entry 5 GB, the Y of a quad > 60 GB.  XR_MIXED_Y_GB
+        #   overrides it.
+        self.y_bytes = memory_budget / 8
+        # groups_ram (default B/4): the coefficient groups of compute (C of the product states, dense per key) in RAM; the
+        #   further ones file-backed in the density spill directory (explicit_store.place_in, bitwise the same; the
+        #   page cache keeps them while there is room): row-3 30 K K1 singlet 27.8 GB, triplet ~70 GB expected.
+        #   XR_MIXED_GROUPS_RAM_GB overrides it.
+        self.groups_ram = memory_budget / 4
+        if "XR_MIXED_GROUPS_RAM_GB" in os.environ:
+            self.groups_ram = float(os.environ["XR_MIXED_GROUPS_RAM_GB"]) * 1e9
+        if "XR_MIXED_Y_GB" in os.environ:
+            self.y_bytes = float(os.environ["XR_MIXED_Y_GB"]) * 1e9
         if group_bytes is None:
             group_bytes = memory_budget / 16
         if "XR_MIXED_GROUP_MB" in os.environ:
@@ -874,17 +896,25 @@ class MixedEvaluator(object):
             else:
                 rows[P] = v
         groups, rows_of = {}, {}
-        for key, rows in acc.items():
+        self._group_pool = {"ram": 0, "limit": self.groups_ram, "mapped": 0}
+        # (key by key, each key's rows dropped once stacked: with acc kept to the end, its rows and the groups were
+        #  both alive, and the freed rows stayed in the heap: [Cu(hfac)2]-nitroxide row-3 298 K K1 triplet, groups
+        #  35.65 GB, RSS 11 -> 85 GB at the start of this stage, 27 GB of it free heap; trimmed below)
+        for key in list(acc):
+            rows = acc.pop(key)
             P = sorted(p for p, v in rows.items() if np.any(v != 0.0))
             width = len(next(iter(rows.values())))
             rows_of[key] = np.array(P, dtype=np.intp)
-            groups[key] = np.array([rows[p] for p in P]).reshape(len(P), width)
-        acc = None
+            groups[key] = _place_group(np.array([rows[p] for p in P]).reshape(len(P), width), self._group_pool)
+        acc = rows = None
+        import heap
+        heap.trim(force=True)
         quads = {}
         for bkey in groups:
             for kkey in groups:
                 quads.setdefault((bkey[2], kkey[2], bkey[3], kkey[3]), []).append((bkey, kkey))
         structs = self._structures(select)
+        n_m = max(1, len({m for st in structs.values() for m in st["J"]}))    # (the orders m of the Y entries)
         # the structures of one contraction: the same weak leg kinds (and, with coupling pairs restricted, the same S
         # slots, so that the S axes of the open densities and of W run over the coupling pairs only)
         by_kinds = {}
@@ -906,7 +936,8 @@ class MixedEvaluator(object):
             sampler = _MemSampler()
             groups_bytes = _deep_bytes(groups) + _deep_bytes(rows_of)
             print(f"MIXED MEMDEBUG start: RSS {_rss() / 1e9:.2f} GB, {n} product states, {len(groups)} keys, groups "
-                  f"{groups_bytes / 1e9:.2f} GB", flush=True)
+                  f"{groups_bytes / 1e9:.2f} GB (in RAM {self._group_pool['ram'] / 1e9:.2f}, file-backed "
+                  f"{self._group_pool['mapped'] / 1e9:.2f})", flush=True)
         y_max = [0]
         # (bridge_parallel: the loop over the quads in forked workers if XR_WORKERS > 1; one unit of work is
         #  a run of quads with the same transition of fragment A, so its held densities stay with one worker)
@@ -951,56 +982,63 @@ class MixedEvaluator(object):
                 Lb, Lk = list(dict.fromkeys(b for b, _ in pairs)), list(dict.fromkeys(k for _, k in pairs))
                 if len(pairs) != len(Lb) * len(Lk):
                     raise RuntimeError("MixedEvaluator: the pairs of a quad are not all combinations of its bra and ket keys")
-                Y = {}
-                qkey = self._quad_key(Lb, Lk, (wA, wAk, wB, wBk))
-                for (kinds, mask), keys in by_kinds.items():
-                    keys = [k for k in keys if structs[k]["dN"] == dN]
-                    if not keys:
-                        continue
-                    # C[(pair, m, path A, path B)][(structure, m)]
-                    C, wid = {}, {}
-                    for key in keys:
-                        st = structs[key]
-                        with _section("coefficient blocks"):
-                            cblock = self._coefficient_block(key, st, Lb, Lk, (wA, wAk, wB, wBk), qkey)
-                        for (qA, qB), A in cblock.items():
-                            ws = [wid.setdefault((key, m), len(wid)) for m in st["J"]]
-                            ib, ik = np.nonzero(A)
-                            for i, k, c in zip(ib.tolist(), ik.tolist(), A[ib, ik].tolist()):
-                                for m, w in zip(st["J"], ws):
-                                    row = C.setdefault((i * len(Lk) + k, m, qA, qB), {})
-                                    row[w] = row.get(w, 0.0) + c
-                    if not C:
-                        continue
-                    sizes = [len(self.ops[f].vectors(bs)) * len(self.ops[f].vectors(ks)) * self.n_wf[f] ** len(kinds[f]) * 8
-                             for f, (bs, ks) in enumerate(((wA, wAk), (wB, wBk)))]
-                    f = int(sizes[1] > sizes[0])
-                    if sizes[f] > self.open_bytes and any(r[0] == "H" for r in structs[keys[0]]["roles"][f]):
-                        with _section("hummr route (_contract_hummr)"):
-                            self._contract_hummr(f, structs, C, wid, (wA, wAk, wB, wBk), Y, sizes[f])
-                        continue
-                    with _section("open densities (numpy route)"):
-                        DA = self._held_density(0, kinds[0], (wA, wAk))
-                        DB = self._held_density(1, kinds[1], (wB, wBk))
-                    rows = [r for r in C if r[2] in DA and r[3] in DB]
-                    if not rows:
-                        continue
-                    if mask is not None:
-                        DA, DB = ({q: self._on_pairs(D, mask[f]) for q, D in Df.items()} for f, Df in ((0, DA), (1, DB)))
-                    with _section("weights W (numpy route)"):
-                        Wlist = [self._full_weights(k, structs[k], m) for k, m in wid]
-                    if len(Wlist) * Wlist[0].nbytes <= self.chunk_bytes:
-                        Wlist = np.stack(Wlist)
-                    by_paths = {}
-                    for r in rows:
-                        by_paths.setdefault(r[2:], []).append(r)
-                    for (qA, qB), rs in by_paths.items():
-                        with _section("numpy route (_contract)"):
-                            self._contract(DA[qA], DB[qB], rs, C, Wlist, Y)
-                if mon is not None:
-                    y_max[0] = max(y_max[0], _deep_bytes(Y))
-                with _section("projection onto the products"):
-                    self._project(Y, Lb, Lk, groups, rows_of, out)
+                # (the pairs of the quad in parts whose Y fits y_bytes, see _pair_chunks: each part is independent)
+                for Lb, Lk in self._pair_chunks(Lb, Lk, (wA, wAk, wB, wBk), n_m):
+                    Y = {}
+                    qkey = self._quad_key(Lb, Lk, (wA, wAk, wB, wBk))
+                    for (kinds, mask), keys in by_kinds.items():
+                        keys = [k for k in keys if structs[k]["dN"] == dN]
+                        if not keys:
+                            continue
+                        # C[(pair, m, path A, path B)][(structure, m)]
+                        C, wid = {}, {}
+                        for key in keys:
+                            st = structs[key]
+                            with _section("coefficient blocks"):
+                                cblock = self._coefficient_block(key, st, Lb, Lk, (wA, wAk, wB, wBk), qkey)
+                            for (qA, qB), A in cblock.items():
+                                ws = [wid.setdefault((key, m), len(wid)) for m in st["J"]]
+                                ib, ik = np.nonzero(A)
+                                for i, k, c in zip(ib.tolist(), ik.tolist(), A[ib, ik].tolist()):
+                                    for m, w in zip(st["J"], ws):
+                                        row = C.setdefault((i * len(Lk) + k, m, qA, qB), {})
+                                        row[w] = row.get(w, 0.0) + c
+                        if not C:
+                            continue
+                        sizes = [len(self.ops[f].vectors(bs)) * len(self.ops[f].vectors(ks)) * self.n_wf[f] ** len(kinds[f]) * 8
+                                 for f, (bs, ks) in enumerate(((wA, wAk), (wB, wBk)))]
+                        f = int(sizes[1] > sizes[0])
+                        if sizes[f] > self.open_bytes and any(r[0] == "H" for r in structs[keys[0]]["roles"][f]):
+                            with _section("hummr route (_contract_hummr)"):
+                                self._contract_hummr(f, structs, C, wid, (wA, wAk, wB, wBk), Y, sizes[f])
+                            continue
+                        with _section("open densities (numpy route)"):
+                            DA = self._held_density(0, kinds[0], (wA, wAk))
+                            DB = self._held_density(1, kinds[1], (wB, wBk))
+                        rows = [r for r in C if r[2] in DA and r[3] in DB]
+                        if not rows:
+                            continue
+                        if mask is not None:
+                            DA, DB = ({q: self._on_pairs(D, mask[f]) for q, D in Df.items()} for f, Df in ((0, DA), (1, DB)))
+                        with _section("weights W (numpy route)"):
+                            Wlist = [self._full_weights(k, structs[k], m) for k, m in wid]
+                        if len(Wlist) * Wlist[0].nbytes <= self.chunk_bytes:
+                            Wlist = np.stack(Wlist)
+                        by_paths = {}
+                        for r in rows:
+                            by_paths.setdefault(r[2:], []).append(r)
+                        for (qA, qB), rs in by_paths.items():
+                            with _section("numpy route (_contract)"):
+                                self._contract(DA[qA], DB[qB], rs, C, Wlist, Y)
+                    if mon is not None:
+                        y_max[0] = max(y_max[0], _deep_bytes(Y))
+                    with _section("projection onto the products"):
+                        self._project(Y, Lb, Lk, groups, rows_of, out)
+                    Y = None                    # (freed before the next part is formed)
+                    # (the freed Y, open densities and intermediates back to the system: heap.trim checks at most
+                    #  every XR_TRIM_INTERVAL s; before, nothing trimmed in this stage, 27 GB of free heap resident in
+                    #  the row-3 298 K K1 triplet)
+                    heap.trim()
             bridge_parallel.unit_stop()
             if bridge_parallel.in_region() and bridge_parallel.worker_index() > 0:
                 mixed_stats_report(f"worker {bridge_parallel.worker_index()}")
@@ -1071,14 +1109,30 @@ class MixedEvaluator(object):
             cost[a] = cost.get(a, 0.0) + nAb * nAk * nBb * nBk * (np.sqrt(cAb * cAk) + np.sqrt(cBb * cBk))
         order = sorted(groups, key=lambda a: (-cost[a], repr(a)))
         return [q for a in order for q in groups[a]]
+    def _pair_chunks(self, Lb, Lk, quad, n_m):
+        """the bra keys Lb and ket keys Lk of a quad in parts [(Lb part, Lk part)] whose Y (n_m dense entries of
+        (nA, nAk, nB, nBk) per bra x ket key pair) fits y_bytes; one pair at least.  The parts are exact: a Y entry,
+        its coefficients and its projection belong to one pair"""
+        wA, wAk, wB, wBk = quad
+        entry = 8 * n_m * len(self.ops[0].vectors(wA)) * len(self.ops[0].vectors(wAk)) \
+                * len(self.ops[1].vectors(wB)) * len(self.ops[1].vectors(wBk))
+        if entry * len(Lb) * len(Lk) <= self.y_bytes:
+            return [(Lb, Lk)]
+        n_pairs = max(1, int(self.y_bytes // entry))
+        ck = min(len(Lk), n_pairs)
+        cb = max(1, n_pairs // ck)
+        parts = [(Lb[i:i + cb], Lk[j:j + ck]) for i in range(0, len(Lb), cb) for j in range(0, len(Lk), ck)]
+        _count("Y split: quads, parts, pairs", 1, len(parts), len(Lb) * len(Lk))
+        return parts
     def _scale_budgets(self, factor):
         """(bridge_parallel) the caches and chunk sizes of this evaluator times factor; returns the restore function"""
         caches = (self._memo, self._dens, self._fcache, self._wcache, self._bra_ops)
-        old = [c.max_bytes for c in caches], self.chunk_bytes, self.group_bytes, self.held_bytes
+        old = [c.max_bytes for c in caches], self.chunk_bytes, self.group_bytes, self.held_bytes, self.y_bytes
         for c in caches:
             c.max_bytes *= factor
         self.chunk_bytes *= factor
         self.group_bytes *= factor
+        self.y_bytes *= factor
         # (the open densities of the current transition of A are needed for every quad of its run, which one worker
         #  evaluates: they are held up to the unscaled budget of the open densities (as in the serial run, where they
         #  stay in _dens).  Scaled down, the largest no longer fit anywhere and were rebuilt for every quad: Fe2+/water
@@ -1088,7 +1142,7 @@ class MixedEvaluator(object):
         def restore():
             for c, mb in zip(caches, old[0]):
                 c.max_bytes = mb
-            self.chunk_bytes, self.group_bytes, self.held_bytes = old[1], old[2], old[3]
+            self.chunk_bytes, self.group_bytes, self.held_bytes, self.y_bytes = old[1], old[2], old[3], old[4]
         return restore
     def _project(self, Y, Lb, Lk, groups, rows_of, out):
         """out[m] += sum_(b, k) G_b Y[(b, k), m] G_k^T for the pairs of one quad (pair index b * len(Lk) + k), one

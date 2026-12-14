@@ -179,7 +179,8 @@ except ImportError:
 # Between the weak spin blocks (XR_BRIDGE_BLOCK_RELEASE=1, default): the kernel memo goes to the disk spill (read
 # back on its next request, never recomputed; kept in memory without a spill directory), the embedded vectors of the
 # sigma routes are dropped (rebuilt on request, a scatter of the state vectors), and malloc_trim(0) returns the free
-# arena pages (heap.trim only trims when the free arena bytes grew, which they do not when freed pages are reused).
+# arena pages (heap.trim before 2026-12-12 only trimmed when the free arena bytes grew, which they do not when freed
+# pages are reused; it now also tests the resident memory beyond the live malloc data).
 # The (11|3) triplet K=1 entered its largest block with 69 GB, of them 6.5 GB memo, 1.8 GB embedded vectors and
 # ~12 GB free arena pages, and its order-2 potential terms there need more than 36 GB on top.
 BLOCK_RELEASE = _os.environ.get("XR_BRIDGE_BLOCK_RELEASE", "1") == "1"
@@ -226,7 +227,7 @@ def _release_block_caches(mon, S2w):
         r0 = heap.rss()
         heap._libc.malloc_trim(0)
         trimmed = max(r0 - heap.rss(), 0)
-        heap._last_free[0] = heap._libc.mallinfo2().fordblks
+        heap.mark_trimmed()
     if mon:
         mon.stage(f"S2w {S2w}: released between blocks (kernel memo {memo / 1e9:.2f} GB to the spill, embedded vectors "
                   f"{emb / 1e9:.2f} GB, open-index cache {rest / 1e9:.2f} GB, malloc_trim {trimmed / 1e9:.2f} GB)")
@@ -760,7 +761,8 @@ class BridgeAssembly(object):
         if BRIDGE_ANALYSIS:
             X.analysis(S2w, pairs, self.n_states)
         if mon:
-            mon.stage(f"S2w {S2w}: projected expansion, {len(X.keys)} keys, {X.nbytes / 1e9:.3f} GB")
+            mon.stage(f"S2w {S2w}: projected expansion, {len(X.keys)} keys, {X.nbytes / 1e9:.3f} GB (file-backed "
+                      f"{X.pool['mapped'] / 1e9:.3f})")
         S_blocks = S_term_blocks(self.weak_dens, self.ints_w[0], t, t, S2w + 1)
         for k in range(self.s_nmax + 1):
             if k not in orders:
@@ -803,14 +805,33 @@ class _PairExpansion(object):
             v = c * np.outer(xA, xB).ravel()
             col[P] = col[P] + v if P in col else v
         self.block, self.keys, self.nbytes = {}, set(), 0
-        for o, by_key in acc.items():
+        # (XR_BRIDGE_X_RAM_GB: the blocks beyond this many GB file-backed in the density spill directory,
+        #  explicit_store.place_in, bitwise the same; default all in RAM.  Row-3 30 K K1 triplet S2w 2: 26.7 GB)
+        lim = _os.environ.get("XR_BRIDGE_X_RAM_GB")
+        self.pool = {"ram": 0, "limit": None if not lim else float(lim) * 1e9, "mapped": 0}
+        try:
+            from hummr_dens import explicit_store as _store
+        except ImportError:
+            _store = None
+        # (block by block, the columns of each dropped once stacked, then trimmed: with acc kept to the end, the
+        #  columns and the blocks were both alive and the freed columns stayed in the heap, [Cu(hfac)2]-nitroxide
+        #  row-3 30 K K1 triplet S2w 2: X 26.7 GB, RSS 40 -> 89 GB, the weak terms from there OOM at 100G)
+        for o in list(acc):
+            by_key = acc.pop(o)
             self.block[o] = {}
-            for key, col in by_key.items():
+            for key in list(by_key):
+                col = by_key.pop(key)
                 cols = np.array(sorted(col))
                 M = np.ascontiguousarray(np.stack([col[P] for P in cols], axis=1))
+                col = None
+                if _store is not None and self.pool["limit"] is not None:
+                    M = _store.place_in(M, self.pool, tag="x")
                 self.block[o][key] = (cols, M)
                 self.keys.add(key)
                 self.nbytes += M.nbytes
+        acc = by_key = None
+        import heap
+        heap.trim(force=True)
         self.part = part if BRIDGE_ANALYSIS else None
     def analysis(self, S2w, pairs, n_states):
         """(XR_BRIDGE_ANALYSIS) per fragment and weak sector: its weak basis size, the number of distinct component

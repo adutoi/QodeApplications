@@ -148,6 +148,11 @@ class _multiplicities(object):
                         self._results[key] += result
 
         return self._results[key]
+
+    def drop(self, label):
+        """forgets the memoized block of label (of the current state window)"""
+        window = state_window.memo_token()
+        self._results.pop(label if window is None else (label, window), None)
     
 class _charges(object):
 
@@ -263,6 +268,19 @@ class blocks(object):
         blocks object is released, 24 GB of the 33 GB peak of the Cu2+ K1 bridge at 2.50 A)
         """
         self._items = {}
+    def drop_sector_results(self, subsystem, charges, multiplicities):
+        """
+        forgets the evaluated (memoized) diagram blocks of one subsystem and its transition (charges and multiplicities
+        as in self[subsystem][charges][multiplicities], all diagram labels and state windows); for XR_term.dimer_matrix
+        once a sector block is complete: a dimer block of a sector pair is not requested again in that matrix, and
+        the memoized dense blocks of all diagrams of all sector pairs otherwise stay alive with the blocks object
+        (the leakage-form XR[2] at K = 0, get_leakage_metric_H: 58 GB of the 88 GB peak of the [Cu(hfac)2]-nitroxide
+        row-3 triplet at 298 K, > 100 GB at 30 K)
+        """
+        sub = self._items.get(tuple(subsystem))
+        chg = sub._items.get(tuple(charges)) if sub is not None else None
+        if chg is not None:
+            chg._items.pop(tuple(multiplicities), None)
     def __getitem__(self, subsystem):
         if subsystem is None:  subsystem = tuple()        # just to make top-level syntax prettier
         subsystem = tuple(subsystem)                      # dict index must be hashable

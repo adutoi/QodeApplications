@@ -86,6 +86,50 @@ def place(array):
     return mapped
 
 
+def place_in(array, pool, tag="p"):
+    """as place, with the RAM limit of pool ({"ram": bytes in RAM, "limit": bytes or None, "mapped": bytes in files})
+    instead of RAM_LIMIT (other large data that every term reads, e.g. bridge_mixed's coefficient groups, 2026-12-11)"""
+    array = np.asarray(array)
+    n_bytes = array.nbytes
+    from hummr_dens import streamed
+    def keep():
+        pool["ram"] += n_bytes
+        weakref.finalize(array, _pool_release, pool, "ram", n_bytes)
+        return array
+    if pool["limit"] is None or n_bytes < MIN_BYTES or pool["ram"] + n_bytes <= pool["limit"]:
+        return keep()
+    if streamed.SPILL_DIR is None or not streamed._spill_fits(n_bytes):
+        STATS["no spill"] += 1
+        return keep()
+    import time
+    t0 = time.perf_counter()
+    path = os.path.join(streamed.SPILL_DIR, f"dens_{os.getpid()}_{tag}{next(_ids)}.npy")
+    mapped = np.lib.format.open_memmap(path, mode="w+", dtype=array.dtype, shape=array.shape)
+    mapped[...] = array
+    mapped.flush()
+    STATS["map write s"] += time.perf_counter() - t0
+    pool["mapped"] += n_bytes
+    streamed._spill_bytes[0] += n_bytes
+    weakref.finalize(mapped, _pool_release_file, pool, path, n_bytes)
+    return mapped
+
+
+def _pool_release(pool, field, n_bytes):
+    pool[field] -= n_bytes
+
+
+def _pool_release_file(pool, path, n_bytes):
+    if os.getpid() != _PID:
+        return
+    from hummr_dens import streamed
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    pool["mapped"] -= n_bytes
+    streamed._spill_bytes[0] -= n_bytes
+
+
 import atexit
 atexit.register(lambda: STATS["mapped"] and print(f"EXPLICIT DENSITY STORE at exit: {summary()}, "
                                                    f"{STATS['map write s']:.1f} s writing", flush=True))

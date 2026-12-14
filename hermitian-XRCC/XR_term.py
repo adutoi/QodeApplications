@@ -28,6 +28,12 @@ import time as _time
 # contraction incl. the pre-contractions it triggers first) and the accumulation into the sector block
 # (diagram name -> [calls, lookup s, accumulation s, largest block bytes]; reset/read by the caller)
 DIAGRAM_PROFILE = {} if _os.environ.get("XR_DIAGRAM_PROFILE", "") == "1" else None
+# dimer_matrix drops the memoized dimer diagram blocks of a sector pair once its sector block is complete
+# (diagrammatic_expansion.blocks.drop_sector_results; 2026-12-10).  Without it every dense block of every diagram stayed
+# alive with its blocks object: the leakage-form XR[2] at K = 0 held ~#diagrams x the matrix (58 GB of 88 GB,
+# [Cu(hfac)2]-nitroxide row-3 triplet at 298 K).  Cost: a later dimer_matrix call over the same blocks and diagrams
+# evaluates them again (H0 without the monomer terms after H0 with them).  XR_DROP_DIMER_RESULTS=0: kept, as before.
+DROP_DIMER_RESULTS = _os.environ.get("XR_DROP_DIMER_RESULTS", "1") != "0"
 from qode.util import recursive_looper, compound_range
 
 def _can_couple_to_target(multiplicities, target_mult):
@@ -186,6 +192,13 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                         db = numpy.asarray(diagram_block)
                         if db.shape == direct.shape:
                             direct += db
+                            if DROP_DIMER_RESULTS and len(frags) > 1:
+                                # (a block of all fragments is requested once per sector pair: forgotten now, not
+                                #  after all diagrams of the pair, see DROP_DIMER_RESULTS)
+                                db = diagram_block = None
+                                mobj = op_blocks[tuple(m[x] for x in frags)][subsys_chgs][subsys_mults]
+                                if hasattr(mobj, "drop"):
+                                    mobj.drop(diagram)
                             continue
                     if diagram_block is not None:
                         if block is None:
@@ -243,6 +256,18 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                         block = block.reshape(numpy.prod(n_states_i), numpy.prod(n_states_j))
                     result += block
     recursive_looper(loops, kernel)
+
+def _mirror_upper(a, rows=2048):
+    """a[i, j] = a[j, i] for i > j, in place and in row strips (the same values as numpy.triu(a) + numpy.triu(a, 1).T,
+    which forms three more arrays of the size of a: 12 GB sector blocks of the weak bridge terms of the
+    [Cu(hfac)2]-nitroxide row-3 space at 30 K)"""
+    n = a.shape[0]
+    for i0 in range(0, n, rows):
+        i1 = min(n, i0 + rows)
+        if i0:
+            a[i0:i1, :i0] = a[:i0, i0:i1].T
+        t = a[i0:i1, i0:i1]
+        t[...] = numpy.triu(t) + numpy.triu(t, 1).T
 
 # ---------------------------------------------------------------------------------------------------------------------
 # State chunks (state_window.py): a sector block whose largest intermediate (estimated from the numbers of states and
@@ -616,9 +641,16 @@ def dimer_matrix(
                         evaluate(result)
                     else:
                         _evaluate_chunked(evaluate, result, plan, (rho1, rho2), subsys_indices, subsys_transitions)
+                    if DROP_DIMER_RESULTS:
+                        # (the memoized diagram blocks of this sector pair: not requested again here, see the flag)
+                        chgs = ((bra_chg1, ket_chg1), (bra_chg2, ket_chg2))
+                        mults = ((bra_mult1, ket_mult1), (bra_mult2, ket_mult2))
+                        for ob, _ in terms_list:
+                            if hasattr(ob, "drop_sector_results"):
+                                ob.drop_sector_results(tuple(subsys_indices), chgs, mults)
                     if sink is not None:
                         if symmetric and Ibeg == Jbeg:
-                            result = numpy.triu(result) + numpy.triu(result, 1).T
+                            _mirror_upper(result)
                         sink(Ibeg, Iend, Jbeg, Jend, result)
                         if symmetric and Ibeg < Jbeg:
                             sink(Jbeg, Jend, Ibeg, Iend, result.T)
