@@ -34,6 +34,14 @@ DIAGRAM_PROFILE = {} if _os.environ.get("XR_DIAGRAM_PROFILE", "") == "1" else No
 # [Cu(hfac)2]-nitroxide row-3 triplet at 298 K).  Cost: a later dimer_matrix call over the same blocks and diagrams
 # evaluates them again (H0 without the monomer terms after H0 with them).  XR_DROP_DIMER_RESULTS=0: kept, as before.
 DROP_DIMER_RESULTS = _os.environ.get("XR_DROP_DIMER_RESULTS", "1") != "0"
+# With DROP_DIMER_RESULTS (the block is not kept anyway), a dimer diagram is added into the sector block term by term
+# (diagrammatic_expansion._multiplicities.add_into, 2026-12-14): the sector block, the diagram block and its newest term
+# block were alive together, 36 GB per sector pair in the weak bridge terms of the [Cu(hfac)2]-nitroxide row-3 30 K K1
+# triplet (12 GB blocks; the H_weak peaks 66 -> 106 GB), now the sector block and one term block, 24 GB.  Equal to
+# rounding, not bitwise (another order of the additions).  XR_ADD_INTO=0: the diagram block formed first, as before.
+# Still a lot to gain: the term block is a full-size temporary too; evaluated straight into the sector block (see the
+# TODO at add_into) only the sector block would remain, 12 GB.
+ADD_INTO = _os.environ.get("XR_ADD_INTO", "1") != "0"
 from qode.util import recursive_looper, compound_range
 
 def _can_couple_to_target(multiplicities, target_mult):
@@ -175,6 +183,15 @@ def _evaluate_block(result, op_blocks, frag_order, active_diagrams, subsys_indic
                     subsys_chgs = tuple((chg_i, chg_j) for ((chg_i,_),(chg_j,_)) in subsys_trans_frags)
                     subsys_mults = tuple((mult_i, mult_j) for ((_,mult_i),(_,mult_j)) in subsys_trans_frags)
                     
+                    if ADD_INTO and direct is not None and DROP_DIMER_RESULTS and len(frags) > 1 \
+                            and DIAGRAM_PROFILE is None:
+                        # (the terms of the diagram added into result one by one, the diagram block never formed,
+                        #  see ADD_INTO; False: not of result's shape, memoized now, the general path below)
+                        mobj = op_blocks[tuple(m[x] for x in frags)][subsys_chgs][subsys_mults]
+                        if hasattr(mobj, "add_into") and mobj.add_into(diagram, direct):
+                            mobj.drop(diagram)
+                            timings.record("block evaluation")
+                            continue
                     if DIAGRAM_PROFILE is not None:
                         _t0 = _time.perf_counter()
                     diagram_block = op_blocks[tuple(m[x] for x in frags)][subsys_chgs][subsys_mults][diagram]

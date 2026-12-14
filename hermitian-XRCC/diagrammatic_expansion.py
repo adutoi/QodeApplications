@@ -16,6 +16,7 @@
 #    along with QodeApplications.  If not, see <http://www.gnu.org/licenses/>.
 #
 
+import numpy
 from qode.util import struct
 from precontract import precontract
 import state_window
@@ -148,6 +149,60 @@ class _multiplicities(object):
                         self._results[key] += result
 
         return self._results[key]
+
+    def add_into(self, label, out):
+        """out += the block of label, its terms added one by one, without forming (or memoizing) the block: one term
+        block alive next to out instead of the block and a term block (2026-12-14; the weak bridge's dense 12 GB sector
+        blocks of the [Cu(hfac)2]-nitroxide row-3 30 K K1 triplet: result + block + term = 36 GB per sector pair, now
+        24 GB).  The memoized block if there is one (nothing evaluated twice).  Returns False, and changes nothing in
+        out, if a term block does not have the shape of out; the block is then memoized as by __getitem__.
+        (The terms add into out in another order than out += sum of the terms: equal to rounding, not bitwise.)
+        TODO, larger gain: the term block itself is still a full-size temporary, diagram_term() evaluated into a new
+        array and transposed (_build_block).  Evaluated straight into out (the contraction's last GEMM accumulating
+        into out.transpose(inverse of reorder), beta = 1), the sector pair would need out only: 12 instead of 24 GB
+        there, and no extra pass over the block.  Needs an out argument through _build_block and the diagram terms."""
+        window = state_window.memo_token()
+        key = label if window is None else (label, window)
+        if key in self._results:
+            block = self._results[key]
+            if block is not None:
+                block = numpy.asarray(block)
+                if block.shape != out.shape:
+                    return False
+                out += block
+            return True
+        frag_order = len(self._subsystem)
+        try:
+            terms = self._diagrams.catalog[frag_order][label](
+                self._supersys_info, tuple(zip(self._subsystem, self._charges, self._multiplicities)))
+        except KeyError:
+            raise NotImplementedError("diagram '{}' not implemented for {} bodies".format(label, frag_order))
+        terms = iter(terms)    # (the fallback below continues with the remaining terms)
+        added = False
+        for term_permutation in terms:
+            if term_permutation is None:
+                continue
+            term, permutation = term_permutation
+            result = _build_block(term, permutation, self._bra_det, self._ket_det, label)
+            if result is None or ((self._bra_det or self._ket_det) and len(result) == 0):
+                continue
+            result = numpy.asarray(result)
+            if result.shape != out.shape:
+                if added:
+                    raise ValueError(f"diagram {label}: term blocks of different shapes")
+                # (not an all-fragments block of out's shape: memoized as by __getitem__, for the general path)
+                self._results[key] = result
+                for rest in terms:
+                    if rest is None:
+                        continue
+                    r = _build_block(rest[0], rest[1], self._bra_det, self._ket_det, label)
+                    if r is not None and not ((self._bra_det or self._ket_det) and len(r) == 0):
+                        self._results[key] = self._results[key] + r
+                return False
+            out += result
+            result = None
+            added = True
+        return True
 
     def drop(self, label):
         """forgets the memoized block of label (of the current state window)"""
