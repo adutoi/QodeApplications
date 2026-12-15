@@ -108,6 +108,12 @@ def selection_input(base_blocks, charge, mult, n_roots, epsilon, cfgs_out, point
     _set_keyword(ci, "EpsilonHCI", f"{epsilon:.3e}")
     _set_keyword(ci, "HCICFGsFname", cfgs_in)     # (starting CFGs, the selection iterates from there)
     _set_keyword(ci, "HCIWriteCFGsFname", cfgs_out)
+    # no HCI-PT2 correction (hummr's default DoHCIPT2 true): only the selected CFGs are used, and the PT2 step was
+    # ~25 % of a selection run (pentacene (22,22), EpsilonHCIPT2 1e-6: 36 of 158 s); hci_options can still turn it on
+    _set_keyword(ci, "DoHCIPT2", "false")
+    # hummr's HCI Davidson stops the program after 50 iterations (default DavidsonMaxIter), which is too few for
+    # near-degenerate roots, e.g. tetracene (18,18) anion quartets in CT point charges; hci_options can override it
+    _set_keyword(ci, "DavidsonMaxIter", 500)
     for keyword, value in (hci_options or {}).items():
         _set_keyword(ci, keyword, value)
     return blocks
@@ -120,10 +126,22 @@ def default_hummr_exe():
 def run_selection(blocks, name, scratch_dir, hummr_exe):
     """runs hummr on the input blocks and returns the selected CFGs (the input has to write them to <name>.cfgs)"""
     scratch_dir = Path(scratch_dir)
-    write_blocks(blocks, scratch_dir / f"{name}.inp")
+    inp, cfgs_file = scratch_dir / f"{name}.inp", scratch_dir / f"{name}.cfgs"
+    if os.environ.get("XR_SELECTION_REUSE_RUNS") == "1" and inp.exists() and cfgs_file.exists() \
+            and cfgs_file.stat().st_mtime >= inp.stat().st_mtime:
+        # (opt-in) a finished run of an identical input, e.g. of a selection that was killed later: reused
+        new = scratch_dir / f"{name}.inp.new"
+        write_blocks(blocks, new)
+        same = new.read_bytes() == inp.read_bytes()
+        new.unlink()
+        if same:
+            print(f"selection {name}: finished run with the same input reused", flush=True)
+            return set(cfgs_file.read_text().split())
+    if cfgs_file.exists():
+        cfgs_file.unlink()
+    write_blocks(blocks, inp)
     with open(scratch_dir / f"{name}.out", "w") as out:
         result = subprocess.run([hummr_exe, f"{name}.inp"], cwd=scratch_dir, stdout=out, stderr=subprocess.STDOUT)
-    cfgs_file = scratch_dir / f"{name}.cfgs"
     if result.returncode != 0 or not cfgs_file.exists():
         raise RuntimeError(f"hummr selection run {name} failed, see {scratch_dir / (name + '.out')}")
     return set(cfgs_file.read_text().split())
@@ -161,7 +179,8 @@ def selection_runs(sector, environments, field_strength, include_fields=True, fi
 
 def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_strength=1e-3, scratch_dir="selection",
                   hummr_exe=None, hci_options=None, include_fields=True, field_axes="xyz", field_signs=(+1, -1),
-                  seed_runs=True, seed_spaces=None, reuse=True, seed_sectors=False, given_cfgs=None, given_mode="use"):
+                  seed_runs=True, seed_spaces=None, reuse=True, seed_sectors=False, given_cfgs=None, given_mode="use",
+                  parallel_sectors=None):
     """
     Union of the independent HCI selections (see module docstring) for every sector of one (unique) fragment.
     input_file:     hummr input of the fragment (orbital guess, basis, frozen core/active space as for XR)
@@ -204,6 +223,8 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
     given_mode:     "use" (default): given_cfgs is the space of the sector, no selection run;
                     "seed": the selection of the sector starts from given_cfgs (its first run; the union then also
                     contains them, i.e. a superset of the given space)
+    parallel_sectors: number of sectors selected at the same time (None: XR_SELECTION_PARALLEL, default 1); not with
+                    seed_sectors (the sectors depend on each other then)
     Returns {charge: {mult: set of CFGs}} and writes the unions to <scratch_dir>/union_c<charge>_m<mult>.cfgs
     (to be read with HCICFGsFname).
     """
@@ -230,7 +251,8 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
     order = [(charge, mult) for charge, mults in sectors.items() for mult in mults]
     if seed_sectors:
         order.sort(key=lambda cm: (abs(cm[0]), cm[0] < 0, cm[1]))
-    for charge, mult in order:
+    def select_sector(charge, mult):
+        """the union of the selection runs of one sector (the loop body of the sectors, see parallel_sectors)"""
         n_el = n_el0 - (charge - charge0)
         given = None if given_cfgs is None else given_cfgs.get(charge, {}).get(mult)
         if given is not None:
@@ -255,10 +277,10 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                                       sort_keys=True, default=str).encode()).hexdigest()
         union_file, key_file = scratch_dir / f"union_c{charge}_m{mult}.cfgs", scratch_dir / f"union_c{charge}_m{mult}.key"
         if reuse and union_file.exists() and key_file.exists() and key_file.read_text().strip() == key:
-            selected.setdefault(charge, {})[mult] = set(union_file.read_text().split())
-            print(f"selection c{charge}_m{mult}: {len(selected[charge][mult])} CFGs read from {union_file} "
+            union = set(union_file.read_text().split())
+            print(f"selection c{charge}_m{mult}: {len(union)} CFGs read from {union_file} "
                   f"(same settings)", flush=True)
-            continue
+            return union
         if n_full_csfs(n_orb, n_el, mult) <= n_roots[charge][mult]:
             # (no more CSFs than roots: nothing to select, and hummr's HCI refuses to start; the full space)
             union = full_cfgs(n_orb, n_el, mult)
@@ -267,15 +289,13 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
                   flush=True)
             union_file.write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
             key_file.write_text(key + "\n")
-            selected.setdefault(charge, {})[mult] = union
-            continue
+            return union
         if given is not None and given_mode == "use":
             union = given
             print(f"selection c{charge}_m{mult}: {len(union)} given CFGs used (no selection run)", flush=True)
             union_file.write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
             key_file.write_text(key + "\n")
-            selected.setdefault(charge, {})[mult] = union
-            continue
+            return union
         union = set()
         if seed:
             print(f"selection c{charge}_m{mult}: seeded with {len(seed)} CFGs"
@@ -302,7 +322,22 @@ def select_spaces(input_file, sectors, n_roots, epsilon, environments, field_str
             union |= cfgs
         union_file.write_text("".join(f"{cfg}\n" for cfg in sorted(union)))
         key_file.write_text(key + "\n")
-        selected.setdefault(charge, {})[mult] = union
+        return union
+
+    # the sectors are independent (unless seed_sectors): parallel_sectors > 1 (or XR_SELECTION_PARALLEL) runs that many
+    # sectors at the same time, each in its own hummr process with the OpenMP threads of the environment (e.g. 4 x 16
+    # threads; the memory of the runs adds up)
+    n_par = parallel_sectors if parallel_sectors is not None else int(os.environ.get("XR_SELECTION_PARALLEL", "1") or 1)
+    if seed_sectors or n_par <= 1 or len(order) <= 1:
+        for charge, mult in order:
+            selected.setdefault(charge, {})[mult] = select_sector(charge, mult)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        print(f"selection: {len(order)} sectors, {min(n_par, len(order))} at a time", flush=True)
+        with ThreadPoolExecutor(max_workers=min(n_par, len(order))) as pool:
+            futures = [(charge, mult, pool.submit(select_sector, charge, mult)) for charge, mult in order]
+            for charge, mult, future in futures:
+                selected.setdefault(charge, {})[mult] = future.result()
     return selected
 
 def read_spaces(directory, sectors):

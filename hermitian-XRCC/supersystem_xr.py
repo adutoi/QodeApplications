@@ -52,6 +52,9 @@ between i and j, (-1)^(N_k) if it changes the electron number parity.  CG conven
 (standard Condon-Shortley, the coupling of fragment A's spin with B's as in the two-fragment build).
 """
 
+import os
+import sys
+import mmap
 import time
 import itertools
 from functools import lru_cache
@@ -219,61 +222,238 @@ class PairTerm:
         self.H1_i, self.H1_j = H1_i, H1_j
 
 
-def davidson(matvec, diag, n_roots, guess=None, tol=1e-6, max_iter=200, max_size=None, log=print):
-    """the lowest n_roots (real part) right eigenpairs of a non-symmetric operator, diagonal preconditioner"""
+# tall-skinny linear algebra of the Davidson vectors (dim x few columns): MKL's dgemm is slow for the reduction over
+# a huge dimension (A^T B, K = dim: a few GFLOP/s), so the rows are split over a thread pool with thread-local
+# single-threaded MKL and chunks of TS_CHUNK rows (near the memory bandwidth); numpy fallback without MKL
+_TS = {"pid": None, "n": 0, "pool": None, "gemm": False}
+TS_CHUNK = 16384
+TS_MIN = 1 << 16          # (rows: shorter matrices with plain numpy)
+
+
+def _ts():
+    if _TS["gemm"] is False:
+        try:
+            import ctypes
+            mkl = ctypes.CDLL("libmkl_rt.so.2")
+            g = mkl.cblas_dgemm
+            I, D, P = ctypes.c_int, ctypes.c_double, ctypes.c_void_p
+            g.argtypes = [I, I, I, I, I, I, D, P, I, P, I, D, P, I]
+            g.restype = None
+            _TS["gemm"], _TS["local"] = g, lambda: mkl.MKL_Set_Num_Threads_Local(ctypes.c_int(1))
+        except (OSError, AttributeError):
+            _TS["gemm"] = None
+    n = int(os.environ.get("XR_SS_TR_THREADS") or SupersystemXR._tr_threads_default
+            or os.environ.get("OMP_NUM_THREADS") or 1)
+    if _TS["pid"] != os.getpid() or _TS["n"] != n:
+        from concurrent.futures import ThreadPoolExecutor
+        old = _TS["pool"] if _TS["pid"] == os.getpid() else None
+        if old is not None:
+            old.shutdown(wait=True)
+        init = _TS.get("local") if _TS["gemm"] else None
+        _TS.update(pid=os.getpid(), n=n, pool=ThreadPoolExecutor(n, initializer=init) if n > 1 else None)
+    return _TS
+
+
+def _blas2d(*arrs):
+    return all(x.dtype == np.float64 and x.ndim == 2 and x.strides[1] == 8 and x.strides[0] % 8 == 0
+               and x.strides[0] // 8 >= max(x.shape[1], 1) for x in arrs)
+
+
+def _rows(fn, n_rows):
+    """fn(a, b) for row ranges covering [0, n_rows), in the threads of the pool; returns the list of results"""
+    ts = _ts()
+    if ts["pool"] is None or n_rows < TS_MIN:
+        return [fn(0, n_rows)]
+    e = [int(x) for x in np.linspace(0, n_rows, ts["n"] + 1)]
+    return list(ts["pool"].map(lambda j: fn(e[j], e[j + 1]), range(ts["n"])))
+
+
+def ts_tdot(A, B):
+    """A^T B, A (dim, p), B (dim, q) (row strides arbitrary, unit column stride)"""
+    ts = _ts()
+    p, q = A.shape[1], B.shape[1]
+    if not ts["gemm"] or ts["pool"] is None or A.shape[0] < TS_MIN or p == 0 or q == 0 or not _blas2d(A, B):
+        return A.T @ B
+    g, la, lb = ts["gemm"], A.strides[0] // 8, B.strides[0] // 8
+    pa, pb = A.ctypes.data, B.ctypes.data
+
+    def part(a, b):
+        out = np.zeros((p, q))
+        for c in range(a, b, TS_CHUNK):
+            n = min(TS_CHUNK, b - c)
+            g(101, 112, 111, p, q, n, 1.0, pa + 8 * c * la, la, pb + 8 * c * lb, lb, 1.0, out.ctypes.data, q)
+        return out
+    return np.sum(_rows(part, A.shape[0]), axis=0)
+
+
+def ts_mm(A, C, out=None, alpha=1.0, beta=0.0):
+    """out = alpha A C + beta out, A (dim, p), C (p, q) small; out (dim, q) new if None"""
+    C = np.ascontiguousarray(C, dtype=float)
+    p, q = C.shape
+    if out is None:
+        out, beta = np.empty((A.shape[0], q)), 0.0
+    ts = _ts()
+    if not ts["gemm"] or ts["pool"] is None or A.shape[0] < TS_MIN or p == 0 or q == 0 or not _blas2d(A, out):
+        if p == 0:
+            out *= beta
+        elif beta == 0.0:
+            np.matmul(A, C, out=out) if out.flags.c_contiguous else out.__setitem__(slice(None), A @ C)
+            if alpha != 1.0:
+                out *= alpha
+        else:
+            out *= beta
+            out += alpha * (A @ C)
+        return out
+    g, la, lo, pa, po = ts["gemm"], A.strides[0] // 8, out.strides[0] // 8, A.ctypes.data, out.ctypes.data
+
+    def part(a, b):
+        for c in range(a, b, TS_CHUNK):
+            n = min(TS_CHUNK, b - c)
+            g(101, 111, 111, n, q, p, alpha, pa + 8 * c * la, la, C.ctypes.data, q, beta, po + 8 * c * lo, lo)
+    _rows(part, A.shape[0])
+    return out
+
+
+def ts_copy(dst, src):
+    def part(a, b):
+        np.copyto(dst[a:b], src[a:b])
+    _rows(part, dst.shape[0])
+
+
+def davidson(matvec, diag, n_roots, guess=None, tol=1e-6, max_iter=200, max_size=None, log=print, matmat=None,
+             e_tol=None, res_loose=1e-4, n_keep=None):
+    """the lowest n_roots (real part) right eigenpairs of a non-symmetric operator, diagonal preconditioner;
+    matmat(V) (dim x k) -> A V: the new vectors of an iteration in one call (else matvec per vector).
+    Block orthogonalization (two GEMM passes against the subspace, then within the block), the projected matrix
+    updated with the new columns/rows only, thick restart to n_keep (default 2 n_roots) Ritz vectors without new
+    operator products (A V of the restart vectors from A V and the subspace coefficients).  Converged when all
+    residuals < tol, or (e_tol given) when the energies changed by less than e_tol and all residuals < res_loose.
+    The vector algebra in the row-parallel tall-skinny kernels (ts_*)."""
     dim = len(diag)
+    diag = np.ascontiguousarray(diag, dtype=float)
     max_size = max_size or max(8 * n_roots, 40)
+    n_keep = min(n_keep or 2 * n_roots, max_size - n_roots)
     if guess is None:
-        guess = []
-        for i in np.argsort(diag)[:n_roots]:
-            v = np.zeros(dim)
-            v[i] = 1.0
-            guess.append(v)
+        guess = np.zeros((dim, n_roots))
+        for c, i in enumerate(np.argsort(diag)[:n_roots]):
+            guess[i, c] = 1.0
+    else:
+        guess = np.column_stack(list(guess)) if not isinstance(guess, np.ndarray) or guess.ndim == 1 \
+            else np.array(guess, dtype=float)
     cap = max_size + n_roots
     Vbuf, AVbuf = np.empty((dim, cap)), np.empty((dim, cap))
+    Hs = np.zeros((cap, cap))
     m = 0
+    stats = {"products": 0, "t_ops": 0.0, "t_alg": 0.0}
 
-    def add(vecs):
+    def orthonormalize(W):
+        # W (dim, k): normalized, against V[:, :m] (two passes), then within the block (eigenvectors of the Gram
+        # matrix); returns a new array
+        nrm = np.sqrt(np.maximum(np.diag(ts_tdot(W, W)), 0.0))
+        ok = nrm > 1e-300
+        W = ts_mm(W, np.diag(1.0 / np.where(ok, nrm, 1.0))[:, ok])
+        for _ in range(2):
+            if m:
+                ts_mm(Vbuf[:, :m], ts_tdot(Vbuf[:, :m], W), out=W, alpha=-1.0, beta=1.0)
+            s, U = np.linalg.eigh(ts_tdot(W, W))
+            keep = s > 1e-14
+            if not keep.any():
+                return W[:, :0]
+            W = ts_mm(W, U[:, keep] / np.sqrt(s[keep]))
+        return W
+
+    def add(W):
         nonlocal m
-        for v in vecs:
-            for _ in range(2):
-                v = v - Vbuf[:, :m] @ (Vbuf[:, :m].T @ v)
-            nv = np.linalg.norm(v)
-            if nv > 1e-8 and m < cap:
-                Vbuf[:, m] = v / nv
-                AVbuf[:, m] = matvec(Vbuf[:, m])
-                m += 1
+        t0 = time.time()
+        W = orthonormalize(W)
+        k = min(W.shape[1], cap - m)
+        if k == 0:
+            return
+        m0, m1 = m, m + k
+        ts_copy(Vbuf[:, m0:m1], W[:, :k])
+        del W
+        stats["t_alg"] += time.time() - t0
+        t0 = time.time()
+        if matmat is not None:
+            AW = matmat(Vbuf[:, m0:m1])
+            t1 = time.time()
+            ts_copy(AVbuf[:, m0:m1], AW)
+            del AW
+            stats["t_alg"] += time.time() - t1
+            t0 += time.time() - t1
+        else:
+            for c in range(m0, m1):
+                AVbuf[:, c] = matvec(Vbuf[:, c])
+        stats["products"] += k
+        stats["t_ops"] += time.time() - t0
+        t0 = time.time()
+        Hs[:m1, m0:m1] = ts_tdot(Vbuf[:, :m1], AVbuf[:, m0:m1])
+        if m0:
+            Hs[m0:m1, :m0] = ts_tdot(Vbuf[:, m0:m1], AVbuf[:, :m0])
+        m = m1
+        stats["t_alg"] += time.time() - t0
 
     add(guess)
+    del guess
     n_roots = min(n_roots, m)
+    w_old = None
     for it in range(max_iter):
+        t0 = time.time()
+        w_all, U_all = np.linalg.eig(Hs[:m, :m])
+        order = np.argsort(w_all.real)
+        w, U = w_all[order][:n_roots].real, U_all[:, order][:, :n_roots].real
+        U = U / np.linalg.norm(U, axis=0)
         V, AV = Vbuf[:, :m], AVbuf[:, :m]
-        w, U = np.linalg.eig(V.T @ AV)
-        order = np.argsort(w.real)
-        w, U = w[order][:n_roots].real, U[:, order][:, :n_roots].real
-        X = V @ U
-        R = AV @ U - X * w
-        res = np.linalg.norm(R, axis=0)
-        if it % 5 == 0 or np.all(res < tol):
+        # residuals R = A V U - V U w (the Ritz vectors themselves are not needed)
+        R = ts_mm(AV, U)
+        ts_mm(V, U * w, out=R, alpha=-1.0, beta=1.0)
+        res = np.sqrt(np.maximum(np.diag(ts_tdot(R, R)), 0.0))
+        dE = np.inf if w_old is None else float(np.max(np.abs(w - w_old)))
+        w_old = w
+        done = np.all(res < tol) or (e_tol is not None and dE < e_tol and np.all(res < res_loose)) or m == dim
+        stats["t_alg"] += time.time() - t0
+        if it % 5 == 0 or done:
             log(f"  Davidson {it}: E {np.array2string(w, precision=10)} residuals {np.array2string(res, precision=1)} "
-                f"(subspace {m})")
-        if np.all(res < tol) or m == dim:
+                f"(subspace {m}, dE {dE:.1e})")
+        if done:
             break
-        if m + n_roots > max_size:
-            Q = np.linalg.qr(X)[0]
-            m = 0
-            add(list(Q.T))
-        new = []
-        for k in range(n_roots):
-            if res[k] < tol:
-                continue
-            den = diag - w[k]
+        t0 = time.time()
+        # the correction vectors of the unconverged roots (preconditioned residuals)
+        act = [k for k in range(n_roots) if res[k] >= tol]
+        T = np.empty((dim, len(act)))
+        wa = w[act]
+
+        def precond(a, b):
+            den = diag[a:b, None] - wa[None, :]
             den[np.abs(den) < 1e-4] = 1e-4
-            new.append(R[:, k] / den)
-        add(new)
+            np.divide(R[a:b, act], den, out=T[a:b])
+        _rows(precond, dim)
+        del R
+        if m + len(act) > cap:
+            # thick restart: the n_keep lowest Ritz vectors (orthonormalized in the subspace coordinates)
+            Uk = U_all[:, order][:, :n_keep].real
+            Q, _ = np.linalg.qr(Uk)
+            k = Q.shape[1]
+            for buf in (Vbuf, AVbuf):
+                Bn = ts_mm(buf[:, :m], Q)
+                ts_copy(buf[:, :k], Bn)
+                del Bn
+            Hn = Q.T @ Hs[:m, :m] @ Q
+            Hs[:] = 0.0
+            Hs[:k, :k] = Hn
+            m = k
+        stats["t_alg"] += time.time() - t0
+        add(T)
+        del T
     else:
         log(f"WARNING: Davidson not converged after {max_iter} iterations")
-    return w, X / np.linalg.norm(X, axis=0)
+    log(f"  Davidson: {it + 1} iterations, {stats['products']} operator products {stats['t_ops']:.1f} s, "
+        f"vector algebra {stats['t_alg']:.1f} s")
+    w_all, U_all = np.linalg.eig(Hs[:m, :m])
+    order = np.argsort(w_all.real)
+    w, U = w_all[order][:n_roots].real, U_all[:, order][:, :n_roots].real
+    X = ts_mm(Vbuf[:, :m], U)
+    return w, X / np.sqrt(np.diag(ts_tdot(X, X)))
 
 
 class SupersystemXR:
@@ -316,6 +496,9 @@ class SupersystemXR:
             self.trans.append(self._pair_transitions(p, thresh))
         self.t_setup = time.time() - t0
         self.n_matvec, self.t_matvec = 0, 0.0
+        self._prof = [0.0, 0.0, 0.0, 0.0]    # _apply: transpose in, GEMM, transpose out (s), GEMM flops
+        self._all_units = [u for _, u in self._units()]
+        self._pool = None
 
     def spins(self, K):
         return tuple(self.frags[f].sectors[s][1] - 1 for f, s in enumerate(K))
@@ -368,35 +551,260 @@ class SupersystemXR:
     def blocks(self, x):
         return [x[self.offsets[n]:self.offsets[n + 1]].reshape(s) for n, s in enumerate(self.shapes)]
 
-    def matvec(self, x):
-        t0 = time.time()
-        y = np.zeros_like(x)
-        xb, yb = self.blocks(x), self.blocks(y)
-        for K, X, Y in zip(self.keys, xb, yb):
-            for f in range(self.N):
-                Y += np.moveaxis(np.tensordot(self.h1[f][K[f]], X, axes=([1], [1 + f])), 0, 1 + f)
-        for p, by_ket in zip(self.pairs, self.trans):
+    # ------------------------------------------------------------------------------------------------------------
+    # the operator: units of work (the local terms of a block, the transitions of one pair from one ket block),
+    # applied to several vectors at once (an extra last axis); optionally in forked worker processes
+    # ------------------------------------------------------------------------------------------------------------
+
+    def _units(self):
+        """[(cost, unit)]: ("h1", n) the fragment-local terms of block n, ("pair", p, n) the transitions of pair p
+        from ket block n; cost ~ flops per vector"""
+        units = []
+        for n, s in enumerate(self.shapes):
+            size = int(np.prod(s))
+            units.append((size * sum(s[1:]), ("h1", n)))
+        for q, by_ket in enumerate(self.trans):
+            for n, (G, _) in by_ket.items():
+                units.append((G.shape[0] * int(np.prod(self.shapes[n])), ("pair", q, n)))
+        return units
+
+    _tr = {"pid": None, "pool": None, "n": 1}
+
+    @classmethod
+    def _tr_pool(cls):
+        """the thread pool of the transposes of this process (XR_SS_TR_THREADS, default: the OpenMP threads; numpy's
+        copies and additions release the GIL), created lazily per process (forked workers have their own)"""
+        if cls._tr["pid"] != os.getpid():
+            n = int(os.environ.get("XR_SS_TR_THREADS") or cls._tr_threads_default
+                    or os.environ.get("OMP_NUM_THREADS") or 1)
+            from concurrent.futures import ThreadPoolExecutor
+            cls._tr.update(pid=os.getpid(), n=n, pool=ThreadPoolExecutor(n) if n > 1 else None)
+        return cls._tr
+
+    _tr_threads_default = None
+    TR_MIN = 1 << 20      # (elements: smaller arrays in one thread)
+
+    @classmethod
+    def _par(cls, dst, src, op):
+        """dst = src (op "copy"), dst += src ("add") or dst -= src ("sub"), src a (transposed) view of dst's shape;
+        in chunks along the longest axis (without the last) in the threads of _tr_pool"""
+        tr = cls._tr_pool()
+        if tr["pool"] is None or dst.size < cls.TR_MIN or dst.ndim < 2:
+            chunks = [slice(None)]
+            ax = 0
+        else:
+            ax = int(np.argmax(dst.shape[:-1]))
+            L = dst.shape[ax]
+            nc = min(tr["n"], L)
+            b = np.linspace(0, L, nc + 1).astype(int)
+            chunks = [slice(b[c], b[c + 1]) for c in range(nc)]
+
+        def job(sl):
+            idx = (slice(None),) * ax + (sl,)
+            d, s_ = dst[idx], (src[idx] if src is not None else None)
+            if op == "zero":
+                d[...] = 0.0
+            elif op == "copy":
+                np.copyto(d, s_)
+            elif op == "add":
+                np.add(d, s_, out=d)
+            else:
+                np.subtract(d, s_, out=d)
+        if len(chunks) == 1:
+            job(chunks[0])
+        else:
+            list(tr["pool"].map(job, chunks))
+
+    def _apply(self, units, X, Y):
+        """Y += H X for the given units; X, Y (dim, k), C order"""
+        k = X.shape[1]
+        N = self.N
+        for unit in units:
+            if unit[0] == "h1":
+                n = unit[1]
+                K, s = self.keys[n], self.shapes[n]
+                Xb = X[self.offsets[n]:self.offsets[n + 1]].reshape(s + (k,))
+                Yb = Y[self.offsets[n]:self.offsets[n + 1]].reshape(s + (k,))
+                for f in range(N):
+                    Yb += np.moveaxis(np.tensordot(self.h1[f][K[f]], Xb, axes=([1], [1 + f])), 0, 1 + f)
+                continue
+            _, q, n = unit
+            p = self.pairs[q]
+            G, targets = self.trans[q][n]
             i, j = p.i, p.j
-            order = [0, 1 + i, 1 + j] + [1 + a for a in range(self.N) if a not in (i, j)]
+            K, s_n = self.keys[n], self.shapes[n]
+            Xb = X[self.offsets[n]:self.offsets[n + 1]].reshape(s_n + (k,))
+            order = [0, 1 + i, 1 + j] + [1 + a for a in range(N) if a not in (i, j)] + [N + 1]
             inv = np.argsort(order)
-            for n, (G, targets) in by_ket.items():
-                K, X = self.keys[n], xb[n]
-                Xt = np.ascontiguousarray(np.transpose(X, order)).reshape(X.shape[0] * X.shape[1 + i] * X.shape[1 + j], -1)
-                Yt = G @ Xt
-                odd_between = sum(self.frags[k].odd(K[k]) for k in range(i + 1, j)) % 2 == 1
-                rest = [X.shape[a] for a in order[3:]]
-                r0 = 0
-                for m, rows, odd in targets:
-                    s = self.shapes[m]
-                    T = Yt[r0:r0 + rows].reshape([s[0], s[1 + i], s[1 + j]] + rest)
-                    r0 += rows
-                    if odd and odd_between:
-                        yb[m] -= np.transpose(T, inv)
-                    else:
-                        yb[m] += np.transpose(T, inv)
-        self.n_matvec += 1
+            t0 = time.perf_counter()
+            Xv = np.transpose(Xb, order)
+            Xt = np.empty(Xv.shape)
+            self._par(Xt, Xv, "copy")
+            Xt = Xt.reshape(s_n[0] * s_n[1 + i] * s_n[1 + j], -1)
+            t1 = time.perf_counter()
+            Yt = G @ Xt
+            t2 = time.perf_counter()
+            prof = self._prof
+            prof[0] += t1 - t0
+            prof[1] += t2 - t1
+            prof[3] += 2.0 * G.shape[0] * G.shape[1] * Xt.shape[1]
+            odd_between = sum(self.frags[a].odd(K[a]) for a in range(i + 1, j)) % 2 == 1
+            rest = [Xb.shape[a] for a in order[3:]]      # (the spectators and the vector axis)
+            r0 = 0
+            for m, rows, odd in targets:
+                s = self.shapes[m]
+                T = Yt[r0:r0 + rows].reshape([s[0], s[1 + i], s[1 + j]] + rest)
+                r0 += rows
+                Ym = Y[self.offsets[m]:self.offsets[m + 1]].reshape(s + (k,))
+                self._par(Ym, np.transpose(T, inv), "sub" if odd and odd_between else "add")
+            prof[2] += time.perf_counter() - t2
+
+    def matmat(self, V):
+        """H V for V (dim, k)"""
+        t0 = time.time()
+        V = np.asarray(V)
+        k = V.shape[1]
+        if self._pool is not None:
+            Y = self._pool_matmat(V)
+        else:
+            X = np.ascontiguousarray(V)
+            Y = np.zeros((self.dim, k))
+            self._apply(self._all_units, X, Y)
+        self.n_matvec += k
         self.t_matvec += time.time() - t0
-        return y
+        return Y
+
+    def matvec(self, x):
+        return self.matmat(np.asarray(x)[:, None])[:, 0]
+
+    def start_workers(self, W, threads=None, kmax=8, log=print):
+        """W forked worker processes (W - 1 children + this process) for matmat, each with threads OpenMP/BLAS
+        threads (default OMP_NUM_THREADS // W) on its own block of cores; the units are distributed statically by
+        their cost (largest first, to the least loaded worker); the vectors and the partial results are exchanged
+        in anonymous shared memory (kmax vectors per round: X, and one partial H X per worker); the transitions
+        are shared copy-on-write"""
+        self.stop_workers()
+        if W <= 1:
+            return
+        import bridge_parallel as bp
+        T = int(threads or max(1, int(os.environ.get("OMP_NUM_THREADS") or os.cpu_count() or 1) // W))
+        units = sorted(self._units(), key=lambda t: -t[0])
+        load, mine = [0.0] * W, [[] for _ in range(W)]
+        for cost, unit in units:
+            w = int(np.argmin(load))
+            load[w] += cost
+            mine[w].append(unit)
+        nbytes = self.dim * kmax * 8
+        shm = mmap.mmap(-1, nbytes * (W + 1))
+        dim = self.dim
+
+        def view(slot, k):
+            # slot 0: X, slot 1 + w: the partial H X of worker w; (dim, k) C-contiguous for every k <= kmax
+            return np.frombuffer(shm, dtype=np.float64, count=dim * k, offset=nbytes * slot).reshape(dim, k)
+        sys.stdout.flush(); sys.stderr.flush()
+        pipes, pids = [], []
+        for w in range(1, W):
+            r_cmd, w_cmd = os.pipe()
+            r_ack, w_ack = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    os.close(w_cmd); os.close(r_ack)
+                    for fd in [q for pr in pipes for q in pr]:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    bp._pin(w, T, W, all_threads=False)
+                    bp._set_threads(T, child=True)
+                    SupersystemXR._tr_threads_default = T
+                    while True:
+                        msg = os.read(r_cmd, 8)
+                        if len(msg) < 8:
+                            break
+                        k = int.from_bytes(msg, "little")
+                        if k == 0:
+                            break
+                        Xk, Yw = view(0, k), view(1 + w, k)
+                        self._par(Yw, None, "zero")
+                        self._apply(mine[w], Xk, Yw)
+                        os.write(w_ack, b"1")
+                    code = 0
+                except BaseException:
+                    import traceback
+                    traceback.print_exc()
+                    sys.stderr.flush()
+                finally:
+                    os._exit(code)
+            os.close(r_cmd); os.close(w_ack)
+            pipes.append((w_cmd, r_ack))
+            pids.append(pid)
+        T_old = int(os.environ.get("OMP_NUM_THREADS") or os.cpu_count() or 1)
+        bp._set_threads(T)
+        pinned = bp._pin(0, T, W, all_threads=True)
+        SupersystemXR._tr_threads_default = T
+        SupersystemXR._tr["pid"] = None
+        self._pool = {"W": W, "T": T, "T_old": T_old, "pinned": pinned, "shm": shm, "view": view, "kmax": kmax,
+                      "pipes": pipes, "pids": pids, "mine": mine, "load": load}
+        log(f"supersystem matmat: {W} workers x {T} threads, {len(units)} units, relative loads "
+            f"{np.array2string(np.array(load) / max(load), precision=3)}, shared buffers {nbytes * (W + 1) / 1e9:.2f} GB")
+
+    def _pool_matmat(self, V):
+        P = self._pool
+        W, kmax = P["W"], P["kmax"]
+        k_all = V.shape[1]
+        Y = np.empty((self.dim, k_all))
+        for c0 in range(0, k_all, kmax):
+            k = min(kmax, k_all - c0)
+            view = P["view"]
+            Xk, Y0 = view(0, k), view(1, k)
+            self._par(Xk, V[:, c0:c0 + k], "copy")
+            for w_cmd, _ in P["pipes"]:
+                os.write(w_cmd, int(k).to_bytes(8, "little"))
+            self._par(Y0, None, "zero")
+            self._apply(P["mine"][0], Xk, Y0)
+            Yc = Y[:, c0:c0 + k]
+            self._par(Yc, Y0, "copy")
+            for w, (_, r_ack) in enumerate(P["pipes"], start=1):
+                if os.read(r_ack, 1) != b"1":
+                    raise RuntimeError(f"supersystem matmat: worker {w} failed")
+                self._par(Yc, view(1 + w, k), "add")
+        return Y
+
+    def stop_workers(self):
+        P = getattr(self, "_pool", None)
+        self._pool = None
+        if P is None:
+            return
+        import bridge_parallel as bp
+        for w_cmd, r_ack in P["pipes"]:
+            try:
+                os.write(w_cmd, (0).to_bytes(8, "little"))
+                os.close(w_cmd); os.close(r_ack)
+            except OSError:
+                pass
+        for pid in P["pids"]:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        bp._set_threads(P["T_old"])
+        bp._unpin(P["pinned"])
+        SupersystemXR._tr_threads_default = None
+        SupersystemXR._tr["pid"] = None
+        shm = P.pop("shm")
+        P.clear()                  # (the numpy views of the buffer first)
+        try:
+            shm.close()
+        except BufferError:        # (a view still alive elsewhere: freed with it)
+            pass
+
+    def __del__(self):
+        try:
+            self.stop_workers()
+        except Exception:
+            pass
 
     def diagonal(self):
         d = np.zeros(self.dim)
@@ -431,7 +839,7 @@ class SupersystemXR:
         return out
 
     def davidson(self, n_roots, **kw):
-        return davidson(self.matvec, self.diagonal(), n_roots, **kw)
+        return davidson(self.matvec, self.diagonal(), n_roots, matmat=self.matmat, **kw)
 
     def describe(self):
         return (f"{self.N} fragments, {len(self.pairs)} pairs, {self.dim} spin-coupled product states in {len(self.keys)} "

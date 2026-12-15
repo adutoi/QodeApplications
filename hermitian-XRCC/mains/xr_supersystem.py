@@ -57,7 +57,81 @@ def _side(info, d_exp, side):
     return [tuple(x) for x in info["sectors"]], np.load(f"{d_exp}/H1_iso.npy"), info["e_iso"], n_elec
 
 
-def solve(layout, orders=None, mults=(1, 3), n_roots=2, target_charge=0, tol=1e-6, max_size=None, log=print):
+def character(H, vecs, top=6):
+    """
+    character of the roots of an N-fragment XR[0] solve (orthonormal product basis): weights of the ground state
+    (GS: all fragments in their lowest neutral singlet), local excitations (LE k: fragment k in a higher state of its
+    neutral ground sector), triplet pairs (TT kl: fragments k and l in neutral triplets, all others in their
+    ground state; coupled to the total spin), charge transfer (CT d>a: fragment d cation, a anion, others neutral),
+    and the rest (other).  The fragment states are rotated to the eigenbasis of their isolated monomer Hamiltonian
+    within each sector first (the weights of whole sectors are invariant).  Returns per root {label: weight}.
+    """
+    from collections import defaultdict
+    U = [[np.linalg.eigh(0.5 * (f.H1[sl, sl] + f.H1[sl, sl].T))[1] for sl in f.slices] for f in H.frags]
+    ground = []
+    for f in H.frags:
+        # (the ground sector: neutral, lowest multiplicity listed)
+        neutral = [n for n, (c, m, _) in enumerate(f.sectors) if c == 0]
+        ground.append(min(neutral, key=lambda n: f.sectors[n][1]))
+    out = []
+    for r in range(vecs.shape[1]):
+        W = defaultdict(float)
+        for n, (K, s) in enumerate(zip(H.keys, H.shapes)):
+            C = vecs[H.offsets[n]:H.offsets[n + 1], r].reshape(s)
+            for f in range(H.N):
+                C = np.moveaxis(np.tensordot(U[f][K[f]].T, C, axes=([1], [1 + f])), 0, 1 + f)
+            P = (C ** 2).sum(axis=0)                     # (sum over the coupling paths)
+            chg = [H.frags[f].sectors[K[f]][0] for f in range(H.N)]
+            if any(chg):
+                pos = [f for f in range(H.N) if chg[f] == 1]
+                neg = [f for f in range(H.N) if chg[f] == -1]
+                if len(pos) == 1 and len(neg) == 1 and sum(map(abs, chg)) == 2:
+                    W[f"CT {pos[0]}>{neg[0]}"] += P.sum()
+                else:
+                    W["other"] += P.sum()
+                continue
+            in_ground = [K[f] == ground[f] for f in range(H.N)]
+            nonground = [f for f in range(H.N) if not in_ground[f]]
+            mults = [H.frags[f].sectors[K[f]][1] for f in range(H.N)]
+            if not nonground:
+                # all in the ground sector: split by the excited fragments (index > 0 in the eigenbasis)
+                tot = P.sum()
+                idx0 = tuple([0] * H.N)
+                W["GS"] += P[idx0]
+                for f in range(H.N):
+                    sl = [0] * H.N
+                    sl[f] = slice(1, None)
+                    W[f"LE {f}"] += P[tuple(sl)].sum()
+                W["other"] += tot - P[idx0] - sum(P[tuple([0] * f + [slice(1, None)] + [0] * (H.N - f - 1))].sum()
+                                                  for f in range(H.N))
+            elif len(nonground) == 2 and all(mults[f] == 3 for f in nonground):
+                k, l = nonground
+                sl = [0] * H.N
+                sl[k] = slice(None); sl[l] = slice(None)
+                lowest = [0] * H.N
+                tt0 = P[tuple(lowest)]
+                W[f"TT {k}{l}"] += tt0
+                W[f"TT* {k}{l}"] += P[tuple(sl)].sum() - tt0
+                W["other"] += P.sum() - P[tuple(sl)].sum()
+            else:
+                W["other"] += P.sum()
+        out.append(dict(W))
+    return out
+
+
+def _print_character(chars, energies, log=print, min_weight=0.01):
+    for r, (W, E) in enumerate(zip(chars, energies)):
+        items = sorted(((w, k) for k, w in W.items() if w >= min_weight), reverse=True)
+        groups = {"GS": 0.0, "LE": 0.0, "TT": 0.0, "CT": 0.0, "other": 0.0}
+        for k, w in W.items():
+            g = k.split()[0].rstrip("*")
+            groups[g if g in groups else "other"] += w
+        log(f"CHARACTER root {r} E {E:.8f}: " + ", ".join(f"{g} {w:.3f}" for g, w in groups.items()) + "  |  "
+            + ", ".join(f"{k} {w:.3f}" for w, k in items))
+
+
+def solve(layout, orders=None, mults=(1, 3), n_roots=2, target_charge=0, tol=1e-6, max_size=None, log=print,
+          e_tol=None):
     """
     the lowest n_roots roots of every XR order and total multiplicity: layout {"n_frag": N, "pairs": [{"i", "j",
     "export": directory, "label": label of the pair in the export}]} (i < j, fragment i is A of the export);
@@ -104,9 +178,25 @@ def solve(layout, orders=None, mults=(1, 3), n_roots=2, target_charge=0, tol=1e-
             t0 = time.time()
             H = SupersystemXR(frags, pairs, target_charge=target_charge, target_mult=mult)
             log(f"XR[{order}] multiplicity {mult}: {H.describe()}")
-            w, _ = H.davidson(n_roots, tol=tol, max_size=max_size or max(4 * n_roots, 20))
+            # XR_SS_WORKERS=W (XR_SS_THREADS=T): the matmat in W forked processes of T threads each
+            W = int(os.environ.get("XR_SS_WORKERS", "1"))
+            if W > 1:
+                H.start_workers(W, threads=int(os.environ.get("XR_SS_THREADS", "0")) or None, kmax=n_roots, log=log)
+            try:
+                w, vecs = H.davidson(n_roots, tol=tol, max_size=max_size or max(4 * n_roots, 20), e_tol=e_tol, log=log)
+            finally:
+                H.stop_workers()
             log(f"XR[{order}] multiplicity {mult} roots (total energies): " + ", ".join(f"{x + E_nuc:.10f}" for x in w)
-                + f"   ({time.time() - t0:.1f} s)")
+                + f"   ({time.time() - t0:.1f} s; {H.n_matvec} vector products in {H.t_matvec:.1f} s)")
+            try:
+                _print_character(character(H, vecs), [x + E_nuc for x in w], log=log)
+            except Exception as e:
+                log(f"character analysis failed: {e!r}")
+            if os.environ.get("XR_SS_SAVE_VECS"):
+                np.save(f"{os.environ['XR_SS_SAVE_VECS']}_o{order}_m{mult}.npy", vecs)
+                json.dump({"keys": [list(map(int, K)) for K in H.keys], "shapes": [list(map(int, s)) for s in H.shapes],
+                           "sectors": [f.sectors for f in frags]},
+                          open(f"{os.environ['XR_SS_SAVE_VECS']}_o{order}_m{mult}.json", "w"))
             results.setdefault(order, {})[mult] = [float(x + E_nuc) for x in w]
             H = None
     return results

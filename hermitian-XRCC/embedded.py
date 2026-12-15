@@ -34,6 +34,7 @@ import itertools
 import os
 import numpy as np
 import opt_einsum as oe
+import heap
 
 from qode.util import struct, timer
 from qode.math.tensornet import raw
@@ -49,6 +50,10 @@ _CHUNK_CHECKED = set()
 _CHUNK_PER_VEC = {}    # see EmbeddedHamiltonian._open
 DIMER_TRIM = os.environ.get("XR_DIMER_TRIM", "1") != "0"      # see EmbeddedHamiltonian._g_trim
 DIMER_GROUP = os.environ.get("XR_DIMER_GROUP", "1") != "0"    # see EmbeddedHamiltonian._dimer_groups
+# XR_SIGMA_SECTOR_RESIDENT=1: the terms of a sigma call are evaluated grouped by fragment A's sector pair (bra, ket), and
+# hummr's work data (intermediate spaces, op lists, engines) is released after every group, so that only one sector
+# pair's work data is resident (at the cost of rebuilding it in every sigma call), see EmbeddedHamiltonian.sigma
+SIGMA_SECTOR_RESIDENT = os.environ.get("XR_SIGMA_SECTOR_RESIDENT", "0") == "1"
 # hummr's shared op lists during the sigma calls of the Davidson (see EmbeddedHamiltonian._sigma_op_cache):
 # SIGMA_OP_FRACTION of the memory budget, or XR_SIGMA_OP_CACHE_MB (0: hummr's default, the density cache limit)
 SIGMA_OP_FRACTION = 0.25
@@ -474,6 +479,9 @@ class EmbeddedHamiltonian:
         drop = getattr(self.fragment._engine, "drop_open_engines", None)
         if drop is not None and os.environ.get("XR_DROP_OPEN", "1") != "0":    # (XR_DROP_OPEN=0: the old behavior)
             drop()
+            # (the engines' sparse sides are millions of small blocks, freed from the arenas of all OpenMP threads,
+            #  which glibc keeps; heap.trim returns them, rate limited, see heap.py)
+            heap.trim()
 
     def dimer_terms(self, x, transpose=False):
         """the contributions of the individual dimer terms to H^eff x (transpose: (H^eff)^T x), for the density-matrix
@@ -601,8 +609,37 @@ class EmbeddedHamiltonian:
         trial = [x[self.rows[a_bra], j] for j in range(self.dim_b)]
         y[self.rows[a_ket], cols] += self._open(term, trial, np.swapaxes(T, -1, -2), False, transpose=True)
 
+    def _sigma_units(self, x):
+        """the terms of one sigma call as (A bra sector, A ket sector, kind, evaluate(sigma)), in the order of the
+        monomer terms, the overlap dimer terms and the grouped dimer terms (see sigma)"""
+        units = []
+        for (term, sec), T in self.monomer.items():
+            rows = self.rows[sec]
+            if term[0] == "":
+                units.append((sec, sec, ("monomer", "", sec, sec), lambda s, T=T, rows=rows: s.__setitem__(
+                    rows, s[rows] + float(T) * x[rows])))
+                continue
+            def ev(s, term=term, T=T, rows=rows):
+                trial = [x[rows, j] for j in range(self.dim_b)]
+                s[rows] += self._open(term, trial, T, True)
+            units.append((sec, sec, ("monomer", term[0], sec, sec), ev))
+        for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
+            if term[0] != "":
+                continue
+            units.append((a_bra, a_ket, ("dimer", "", a_bra, a_ket),
+                          lambda s, term=term, a_bra=a_bra, a_ket=a_ket, b_ket=b_ket, T=T:
+                          self._add_dimer_term(s, x, term, a_bra, a_ket, b_ket, T, False)))
+        for gkey, a_bra, a_ket, g, cols, Tg in self._dimer_groups():
+            def ev(s, gkey=gkey, a_bra=a_bra, a_ket=a_ket, g=g, cols=cols, Tg=Tg):
+                rows = self.rows[a_ket]
+                trial = [x[rows, j] for c in cols for j in range(c.start, c.stop)]
+                self._add_cols(s[self.rows[a_bra]], g, self._open(gkey[0], trial, Tg, False))
+            units.append((a_bra, a_ket, ("dimer", gkey[0][0], a_bra, a_ket), ev))
+        return units
+
     def sigma(self, x):
-        """H^eff x for x[p, b] (A's CSFs x the other fragment's local states)"""
+        """H^eff x for x[p, b] (A's CSFs x the other fragment's local states); XR_SIGMA_SECTOR_RESIDENT=1: the terms
+        grouped by A's sector pair, hummr's work data released after every group (see SIGMA_SECTOR_RESIDENT)"""
         prof = _SigmaProfile.get()
         scan = os.environ.get("XR_OPEN_CHUNK_SCAN", "")
         if prof and scan:    # (profiling: sigma call i with the i-th XR_OPEN_CHUNK setting of the comma list)
@@ -612,27 +649,20 @@ class EmbeddedHamiltonian:
             print(f"SIGMAPROF sigma {prof.calls + 1}: XR_OPEN_CHUNK={setting}", flush=True)
         self._sigma_op_cache()
         sigma = x @ np.asarray(self.H1_other).T
-        for (term, sec), T in self.monomer.items():
-            rows = self.rows[sec]
-            trial = [x[rows, j] for j in range(self.dim_b)]
-            if term[0] == "":
-                sigma[rows] += float(T) * x[rows]
-                continue
-            t0 = prof.start() if prof else None
-            sigma[rows] += self._open(term, trial, T, True)
-            if prof: prof.stop(t0, ("monomer", term[0], sec, sec))
-        for (term, a_bra, a_ket, b_ket), T in self.dimer.items():
-            if term[0] != "":
-                continue
-            t0 = prof.start() if prof else None
-            self._add_dimer_term(sigma, x, term, a_bra, a_ket, b_ket, T, False)
-            if prof: prof.stop(t0, ("dimer", term[0], a_bra, a_ket))
-        for gkey, a_bra, a_ket, g, cols, Tg in self._dimer_groups():
-            t0 = prof.start() if prof else None
-            rows = self.rows[a_ket]
-            trial = [x[rows, j] for c in cols for j in range(c.start, c.stop)]
-            self._add_cols(sigma[self.rows[a_bra]], g, self._open(gkey[0], trial, Tg, False))
-            if prof: prof.stop(t0, ("dimer", gkey[0][0], a_bra, a_ket))
+        units = self._sigma_units(x)
+        release = getattr(self.fragment._engine, "release_work_data", None) if SIGMA_SECTOR_RESIDENT else None
+        if release is not None:
+            # (stable: within a sector pair the terms keep their order)
+            order = {sp: i for i, sp in enumerate(sorted({(u[0], u[1]) for u in units}))}
+            units.sort(key=lambda u: order[(u[0], u[1])])
+        for i, (a_bra, a_ket, key, ev) in enumerate(units):
+            t0 = prof.start() if prof and key[1] != "" else None
+            ev(sigma)
+            if t0 is not None: prof.stop(t0, key)
+            if release is not None and (i + 1 == len(units) or units[i + 1][:2] != (a_bra, a_ket)):
+                t_r = prof.start() if prof else None
+                release(True)
+                if t_r is not None: prof.stop(t_r, ("release", "", a_bra, a_ket))
         if prof: prof.report(self)
         if prof and os.environ.get("XR_SIGMA_CHECKSUM", "") == "1":
             print(f"SIGMAPROF checksum sigma {prof.calls}: sum {sigma.sum():.15e} norm {np.linalg.norm(sigma):.15e}",

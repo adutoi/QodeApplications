@@ -38,6 +38,7 @@ density, with its H slots contracted with the integrals inside hummr (contract_d
 """
 
 import itertools
+import time
 from collections import OrderedDict
 from functools import lru_cache
 import numpy as np
@@ -965,6 +966,8 @@ class MixedEvaluator(object):
                 h = self._outer
                 outer = (wA, wAk) if h == 0 else (wB, wBk)
                 if self._held_at != outer:
+                    if self._held_at is not None:
+                        self._release_outer_work(h)
                     self._held, self._held_at = {}, outer
                     mine[0] = owns("mixed", outer)
                     if mine[0] and bridge_parallel._unit_log is not None:
@@ -1053,10 +1056,28 @@ class MixedEvaluator(object):
             print("MIXED MEMDEBUG hummr density_sector per type (n_c, n_a): calls, largest bra x ket, largest result GB")
             for (nc_, na_), (nbk, nbytes, calls) in sorted(_mem_sizes.items()):
                 print(f"   ({nc_}, {na_}) {calls:6d} {nbk:8d} {nbytes / 1e9:8.3f}", flush=True)
+        rel = self.__dict__.get("_release_stats")
         print(f"MIXED MEMO orders {sorted(self.orders)}: hummr contractions {self._memo.summary()}; open densities "
-              f"{self._dens.summary()}", flush=True)
+              f"{self._dens.summary()}" + ("" if rel is None else f"; outer-transition releases {rel[0]} "
+              f"({rel[1] / 1e9:.2f} GB, {rel[2]:.1f} s)"), flush=True)
         mixed_stats_report(f"orders {sorted(self.orders)}, {len(quads)} quads")
         return out
+    def _release_outer_work(self, h):
+        """the outer fragment's transition is done: frees the work data of its (weak) hummr instance (intermediate
+        spaces, op lists, engines; rebuilt on demand), so that one transition's work data is resident at a time; not if
+        the inner fragment uses the same instance.  XR_RELEASE_TRANSITION_WORK=0: kept"""
+        if os.environ.get("XR_RELEASE_TRANSITION_WORK", "1") == "0":
+            return
+        engine = getattr(getattr(self.ops[h], "fragment", None), "_engine", None)
+        other = getattr(getattr(self.ops[1 - h], "fragment", None), "_engine", None)
+        release = getattr(engine, "release_work_data", None)
+        if release is None or engine is other:
+            return
+        t0 = time.time()
+        freed = release(True)
+        stats = self.__dict__.setdefault("_release_stats", [0, 0.0, 0.0])
+        stats[0] += 1; stats[1] += freed; stats[2] += time.time() - t0
+
     def _outer_of(self, q):
         """the transition of the outer fragment in the quad q = (bra A, ket A, bra B, ket B)"""
         return tuple(q[:2]) if self._outer == 0 else tuple(q[2:4])

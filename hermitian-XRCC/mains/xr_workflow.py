@@ -61,11 +61,11 @@ HCI_EPSILON_HUMMR = 1e-5    # hummr's default EpsilonHCI (src/info_objects/ci_in
 
 
 def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_filter_thresh_solver=1e-7, target_state=0,
-           target_multiplicity=1, target_charge=0, n_init_states=3, max_states_per_sector=15, n_pool_roots=30, conv_thresh=1e-6, space_conv_thresh=1e-6, davidson_max_size=40, eval_reduced=False,
+           target_multiplicity=1, target_charge=0, n_init_states=3, max_states_per_sector=15, n_pool_roots=30, conv_thresh=1e-6, space_conv_thresh=1e-5, davidson_max_size=40, eval_reduced=False,
            hummr_input="/home/marco/hummr_tests/scratch/be_631g_fci.inp", basis="6-31G", pool="roots", n_csf_passes=1,
            use_gradients=False, grad_level="herm", grad_conv_thresh=1e-5, selected_cfgs=None, selected_engine="hci",
-           hci_epsilon=None, selection_roots=3, field_strength=1e-3, selection_dir=None, streamed=False,
-           memory_budget="auto", pool_order="given", use_davidson=False, dm_perturbation=1e-3, davidson_tol=1e-5,
+           hci_epsilon=None, selection_roots=3, field_strength=1e-3, selection_dir=None, streamed=False, hci_options=None,
+           memory_budget="auto", pool_order="given", use_davidson=False, dm_perturbation=1e-3, davidson_tol=1e-4, sector_drop_thresh=1e-7,
            davidson_preconditioner=True, dm_vectors="right", overlap_check_order=4, selected_spaces_dir=None,
            selection_seed="auto", selection_seed_sectors=False, states_in=None, states_out=None, overlap_min_eigval=0.15, overlap_max_weight=1e-5, overlap_reoptimize=True,
            overlap_max_cycles=4, leakage_metric_order=None, leakage_pair_thresh=None, metric_pair_thresh=None,
@@ -325,6 +325,7 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     selected_cfgs:         optional selected CI space {chg: {mult: set of CFGs}} (hummr_dens.space_selection), used
                            according to selected_engine (the number of initial roots per sector is capped at the number
                            of CSFs of its selected space)
+    hci_options:           extra keywords of the CI block of every selection run, e.g. {"EpsilonGen": 3e-4}
     hci_epsilon:           if given (and selected_cfgs is None), the CI spaces are selected first with this HCI threshold
                            as the union of independent selections (hummr_dens.space_selection.select_spaces) for the
                            actual dimer geometry: the bare fragment, the point charge of the charge-transfer partner
@@ -397,6 +398,15 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
     space_conv_thresh:     Davidson sweeps: additionally the change of the state spaces (relative weight of the new states
                            outside the previous ones) has to be below it, see state_solver_csf.optimize_states
     davidson_tol:          residual norm at which the Davidson iterations of a sweep step are converged
+                           (the earlier steps adaptively looser, see state_solver_csf.DAV_TOL_ADAPT)
+                           The actual convergence is much better than these thresholds: the Ritz energies err only
+                           quadratically in the residual, and a state-space change of weight w moves the energies by
+                           about w times the (small) coupling to the new states.  Naphthalene dimer (4 roots), against
+                           davidson_tol 1e-5: 1e-4 -> <= 0.2 uEh, 3e-4 -> <= 1.5 uEh; space_conv_thresh 1e-6 -> 1e-5 no
+                           change at all (2026-11-30)
+    sector_drop_thresh:    Davidson sweeps: from the second sweep on, a (charge, multiplicity) sector of a fragment with a
+                           weight below this in its (perturbed) reduced density matrix is dropped for good (its states and
+                           CSF rows; e.g. the quintets of a singlet target); 0: never (see state_solver_csf)
     davidson_preconditioner: diagonal preconditioner for the Davidson iterations (diagonal of the embedded Hamiltonian)
     dm_vectors:            "right" or "left_right": eigenvectors of the embedded problem the reduced density matrix of
                            the Davidson sweeps is built from (see state_solver_csf.optimize_states)
@@ -656,7 +666,8 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                                         seed_spaces=seed_spaces, field_strength=field_strength, scratch_dir=scratch, include_fields=True,
                                         field_axes=os.environ.get("XR_FIELD_AXES", "xyz"),
                                         field_signs=tuple(+1 if c == "+" else -1 for c in os.environ.get("XR_FIELD_SIGNS", "+-")),
-                                        seed_sectors=selection_seed_sectors, given_cfgs=given, given_mode=selection_from_mode)
+                                        seed_sectors=selection_seed_sectors, given_cfgs=given, given_mode=selection_from_mode,
+                                        hci_options=hci_options)
             print(f"selected CFGs per sector of {frag_names[f]}:",
                   {chg: {mult: len(cfgs) for mult, cfgs in by_mult.items()} for chg, by_mult in sel_cfgs[f].items()})
     if not hetero:
@@ -703,8 +714,23 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                     engine, frag_sectors[f], bridge_strong, glue=bridge_out is not None and bridge_mode in ("glued", "both")))(f)
         # (selected spaces: the splitting works in a hummr instance of its own after the optimization, see below)
     xr_level_hummr = max(final_orders + [xr_order_solver] + ([2] if leakage_metric_order is not None else []))
+    # states read from a file (states_in, e.g. the pair exports of xr_supersystem): hummr only builds the sector spaces,
+    # the initial CI solves are skipped (XR_STATES_IN_SOLVE=1: solved as before)
+    skip_solve = None
+    if (states_in is not None and max_iter == 0 and frag_mos is None and pool != "roots"
+            and os.environ.get("XR_STATES_IN_SOLVE", "0") != "1"):
+        import pickle
+        with open(states_in, "rb") as fh:
+            st_file = pickle.load(fh)["states"]
+        covered = [{(chg, mult) for chg, by_mult in st.items() for mult, vecs in by_mult.items() if len(vecs)}
+                   for st in st_file]
+        covered += [covered[-1]] * (n_frag - len(covered))
+        # (identical fragments share one hummr instance: the sectors covered for all of them)
+        skip_solve = [covered[f] if hetero else set.intersection(*covered[:n_frag]) for f in uniq]
     init = dens_builder.init_backend([[frag_names[f], frag_inputs[f], roots_f[f], xr_level_hummr,
-                                       sel_cfgs[f] if use_hci[f] else None, split_sectors[f]] for f in uniq])
+                                       sel_cfgs[f] if use_hci[f] else None, split_sectors[f]] for f in uniq],
+                                     skip_solve=skip_solve)
+    memory_report("after the initial solves", trim=True)
     mo_coeffs_f = [init[0][0], init[-1][0]]
     hummr_states_f = [init[0][1], init[-1][1]]
     mo_coeffs = mo_coeffs_f[0]
@@ -756,6 +782,12 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                     if chg in states[frag] and mult in states[frag][chg]:
                         states[frag][chg][mult] = vecs
         print(f"initial states read from {states_in} ({info}):", [count_states(states[frag]) for frag in range(n_frag)])
+        if skip_solve:
+            no_states = [(frag, chg, mult) for frag in range(n_frag) for chg, by_mult in states[frag].items()
+                         for mult, vecs in by_mult.items() if len(vecs) == 0]
+            if no_states:
+                raise RuntimeError(f"states_in without the initial solves: no states for {no_states} in {states_in} "
+                                   "(XR_STATES_IN_SOLVE=1 solves them)")
     if pool == "roots":
         additional_states = [{chg: {mult: [np.array(vec) for vec in vecs[n_init_states:]] for mult, vecs in mult_dict.items()}
                               for chg, mult_dict in st.items()} for st in states_per_frag]
@@ -833,6 +865,20 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         gc.collect()
         memory_report("release_xr_caches", [fragment], trim=True)
 
+    def release_work(frag):
+        """frees the work data of fragment frag's hummr engine (intermediate spaces, op lists, density engines; rebuilt
+        on demand) and returns the freed heap to the system (malloc_trim); not for identical fragments, which share one
+        instance.  XR_RELEASE_WORK=0: kept (the old behavior)"""
+        if hummr_f[frag] is hummr_f[1 - frag] or os.environ.get("XR_RELEASE_WORK", "1") == "0":
+            return
+        release = getattr(hummr_f[frag]._engine, "release_work_data", None)
+        if release is None:
+            return
+        t0 = time.time()
+        freed = release(True)
+        print(f"released the hummr work data of fragment {frag}: {freed / 1e9:.2f} GB in {time.time() - t0:.1f} s",
+              flush=True)
+
     def build_dens(frag, frag_states, xr_level=xr_order_solver, bra_states=None):
         # (identical fragments share the hummr instance)
         return build_frag_densities(dens_builder, frag_names[frag], frag_states, xr_level, BeN[frag].n_elec_ref, bra_states=bra_states,
@@ -856,7 +902,8 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
                                  davidson_preconditioner=davidson_preconditioner,
                                  dm_perturbation=dm_perturbation, dm_vectors=dm_vectors, state_weights=state_weights,
                                  target_weights=target_weights, space_conv_thresh=space_conv_thresh,
-                                 davidson_max_size=davidson_max_size)
+                                 davidson_max_size=davidson_max_size, sector_drop_thresh=sector_drop_thresh,
+                                 release_work=release_work)
         return result, state_weights
 
     (energies, reduced_energies, states), weights = solve_states(states, dens_filter_thresh_solver, max_iter, additional_states)
@@ -1353,7 +1400,9 @@ def run_xr(displacement, max_iter, xr_order_final=0, xr_order_solver=0, dens_fil
         out = spec["dir"]
         os.makedirs(out, exist_ok=True)
         orders = list(spec.get("orders", [0, 1, 2]))
-        st = [st_ev[0], st_ev[1]]
+        # (the state space object of the final evaluation itself: shared_dens keeps its densities, a new list would
+        #  rebuild them)
+        st = st_ev if len(st_ev) == 2 else [st_ev[0], st_ev[1]]
         dens = shared_dens(st, max(orders))
         sectors_f = [[(chg, mult, sl.stop - sl.start) for chg, mult, sl in local_sectors(dens[f]['n_states'], monomer_charges[f])]
                      for f in range(n_frag)]
@@ -1577,7 +1626,7 @@ def run_dimer(spec, **run_xr_kw):
               overlap_max_weight=1e-4, overlap_reoptimize=False, overlap_check_order=3, hci_epsilon=spec.get("eps"),
               bridge_strong=spec.get("bridge", 0), bridge_mode="factorized", bridge_weak_rtol=1e-4, bridge_closure_thresh=1e-8,
               fold_core=True, integrals="ri", pool="none", use_davidson=True, dens_filter_thresh_solver=1e-7,
-              dm_perturbation=1e-2, davidson_tol=1e-5, fragments=fragments, target_charge=spec.get("charge", 0))
+              dm_perturbation=1e-2, fragments=fragments, target_charge=spec.get("charge", 0))
     kw.update(spec.get("run_xr", {}))
     kw.update(run_xr_kw)
     cwd = os.getcwd()

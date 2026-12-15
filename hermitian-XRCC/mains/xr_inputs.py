@@ -69,6 +69,10 @@ CASSCF
   MaxIter 0
 End
 
+CI
+  DavidsonMaxIter 500
+End
+
 Geom
 {geom_block(f["atoms"])}
 End

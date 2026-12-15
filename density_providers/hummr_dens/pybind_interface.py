@@ -93,8 +93,10 @@ def roots_to_text(roots: Mapping[int, Mapping[int, int]]) -> str:
 
 
 def validate_roots(
-    roots: Mapping[int, Mapping[int, int]]
+    roots: Mapping[int, Mapping[int, int]],
+    allow_zero: bool = False,
 ) -> None:
+    """allow_zero: 0 roots are allowed (selected spaces only: the sector's space without a CI solution)"""
 
     if not roots:
         raise ValueError("roots must not be empty")
@@ -114,7 +116,7 @@ def validate_roots(
                     "multiplicities must be positive"
                 )
 
-            if int(nroots) <= 0:
+            if int(nroots) < 0 or (int(nroots) == 0 and not allow_zero):
                 raise ValueError(
                     f"charge={charge}, mult={mult}: "
                     "n_roots must be positive"
@@ -182,6 +184,12 @@ def write_hummr_input(
         f"  OrbStep {orb_step}",
         f"  SwitchOrbStep {switch_orb_step}",
         #f"  XRLevel {xr_level}",
+        "End",
+        "",
+        # hummr's CI Davidson calls exit(1) after DavidsonMaxIter iterations (default 50), which is too few for some
+        # slowly converging sectors, e.g. tetracene (10,10) ions in the TPSCI paper's orbitals (residual 1.4e-6 after 50)
+        "CI",
+        "  DavidsonMaxIter 500",
         "End",
         "",
         "Geom",
@@ -610,11 +618,14 @@ class HummrXRFragment:
     def get_states(
         self,
         roots: Mapping[int, Mapping[int, int]],
+        allow_zero: bool = False,
     ) -> StateVectors:
         """
         Generate the requested FCI states.
 
         roots[charge][multiplicity] = n_roots
+        allow_zero: 0 roots build only the sector's space (selected spaces, set_selected_cfgs; the vectors are then
+                    computed elsewhere, e.g. hummr_dens/solve_worker.py)
         """
 
         if self._engine is None:
@@ -622,7 +633,7 @@ class HummrXRFragment:
                 "fragment has not been initialized"
             )
 
-        validate_roots(roots)
+        validate_roots(roots, allow_zero=allow_zero)
 
         return self._engine.get_states(
             {

@@ -68,6 +68,12 @@ COMPRESS_RECOMPRESS_REL = 1e-15
 # chunks of about the rank are the cheapest
 COMPRESS_TRUNC = float(os.environ.get("XR_COMPRESS_TRUNC", "1e-4"))
 COMPRESS_MIN_NEW = 64
+# Davidson sweeps: a (chg, mult) sector of a fragment whose weight in the (perturbed) reduced density matrix, the
+# trace of its rho over that of all sectors, is below SECTOR_DROP_THRESH (XR_SECTOR_DROP; 0: never) is dropped from
+# the fragment's states (and with it from its rows when it is optimized itself, i.e. for good), from the second sweep
+# on (the first one gives every sector the chance to grow).  E.g. the quintets of the pentacene singlet (1e-8 of the
+# weight): their states only cost columns (the other fragment's states) and CSF rows of every sigma
+SECTOR_DROP_THRESH = float(os.environ.get("XR_SECTOR_DROP", "1e-7"))
 # Davidson sweeps: adaptive residual tolerance per sweep step (XR_DAV_TOL_ADAPT=0: davidson_tol throughout): the
 # early steps change the state spaces far more than a tight residual changes the result, so the tolerance is
 # min(DAV_TOL_LOOSE, sqrt(DAV_TOL_FACTOR x |dE|)) with |dE| the largest change of the target energies in the previous
@@ -119,9 +125,24 @@ if MEMDEBUG:
 STAGE_MEM = os.environ.get("XR_STAGE_MEM", "") == "1"
 
 
+def _heap_dump(label):
+    """tcmalloc heap profile dump (LD_PRELOAD libtcmalloc and HEAPPROFILE=<prefix> set; no-op otherwise)"""
+    if not os.environ.get("HEAPPROFILE"):
+        return
+    import ctypes
+    try:
+        lib = ctypes.CDLL(None)
+        if lib.IsHeapProfilerRunning():
+            lib.HeapProfilerDump(label.encode()[:60])
+            print(f"HEAPDUMP {label}", flush=True)
+    except (AttributeError, OSError) as e:
+        print(f"HEAPDUMP failed: {e!r}", flush=True)
+
+
 def _stage_mem(stage, frag, emb=None, trim=False):
     if not STAGE_MEM:
         return
+    _heap_dump(f"f{frag} {stage}")
     import ctypes
     from get_xr_result_spin_adapt import _mallinfo2
     GB = 1e9
@@ -141,6 +162,92 @@ def _stage_mem(stage, frag, emb=None, trim=False):
     if trim:
         libc.malloc_trim(0)
         print(f"STAGEMEM frag {frag} [{stage}, after malloc_trim]: RSS {rss()['VmRSS'] / GB:.2f} GB", flush=True)
+
+
+def _dens_bytes(obj, depth=0, seen=None, out=None):
+    """XR_STAGE_MEM diagnostics: bytes of the numpy arrays reachable from a density object (dicts, lists, tuples,
+    attributes of plain objects), split into own data and foreign (C++) buffers; each buffer is counted once"""
+    if seen is None:
+        seen = set()
+    if out is None:
+        out = {"own": 0, "foreign": 0, "n": 0, "foreign_types": {}}
+    if depth > 12 or id(obj) in seen:
+        return out
+    seen.add(id(obj))
+    if isinstance(obj, np.ndarray):
+        base = obj
+        while isinstance(base.base, np.ndarray):
+            base = base.base
+        if base is not obj:
+            if id(base) in seen:
+                return out
+            seen.add(id(base))
+        out["n"] += 1
+        if base.base is None:
+            out["own"] += base.nbytes
+        else:
+            out["foreign"] += base.nbytes
+            t = type(base.base).__name__
+            out["foreign_types"][t] = out["foreign_types"].get(t, 0) + base.nbytes
+        return out
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _dens_bytes(v, depth + 1, seen, out)
+    elif isinstance(obj, (list, tuple, set)):
+        for v in obj:
+            _dens_bytes(v, depth + 1, seen, out)
+    elif hasattr(obj, "__dict__") and not type(obj).__module__.startswith(("hummr_python", "pybind11", "builtins")):
+        for v in vars(obj).values():
+            _dens_bytes(v, depth + 1, seen, out)
+    return out
+
+
+def _stage_dens(stage, frag, dens, release_work=None):
+    """XR_STAGE_MEM: the array bytes held by the density objects; XR_STAGE_RELEASE=1 additionally releases the
+    hummr work data of both fragments (a diagnostic: rebuilt on demand) and drops all cached density engines, and
+    reports the heap freed by each"""
+    if not STAGE_MEM:
+        return
+    GB = 1e9
+    out, seen = None, set()
+    for d in dens:
+        out = _dens_bytes(d, 0, seen, out)
+    print(f"STAGEDENS frag {frag} [{stage}]: {out['n']} arrays, own data {out['own'] / GB:.2f} GB, foreign buffers "
+          f"{out['foreign'] / GB:.2f} GB {({k: round(v / GB, 2) for k, v in out['foreign_types'].items()})}", flush=True)
+    try:
+        from hummr_dens.streamed import INSTANCES
+        for p in list(INSTANCES):
+            eng = p.fragment._engine
+            info = eng.memory_info() if hasattr(eng, "memory_info") else {}
+            print(f"STAGEDENS frag {frag} [{stage}] provider {id(p) % 10000} engine {id(eng) % 10000}: cache "
+                  f"{p.cache_bytes() / GB:.2f} GB; " + ", ".join(f"{k} {v / GB:.2f}" for k, v in info.items()),
+                  flush=True)
+    except Exception as e:
+        print(f"STAGEDENS providers: {e!r}")
+    if os.environ.get("XR_STAGE_RELEASE", "") != "1":
+        return
+    import ctypes
+    from get_xr_result_spin_adapt import _mallinfo2
+    libc = ctypes.CDLL("libc.so.6"); libc.mallinfo2.restype = _mallinfo2
+    heap = lambda: libc.mallinfo2().uordblks / GB
+    h0 = heap()
+    if release_work is not None:
+        for f in range(2):
+            release_work(f)
+            print(f"STAGEDENS frag {frag} [{stage}]: heap in use after releasing the work data of fragment {f}: "
+                  f"{heap():.2f} GB (before {h0:.2f})", flush=True)
+    try:
+        from hummr_dens.streamed import INSTANCES
+        provs = {id(p.fragment._engine): p for p in list(INSTANCES)}
+        for p in provs.values():
+            p.fragment._engine.set_density_cache_limit(0)
+        print(f"STAGEDENS frag {frag} [{stage}]: heap in use after dropping all cached density engines {heap():.2f} GB",
+              flush=True)
+        for p in provs.values():
+            if p.memory_budget is not None:
+                p.fragment._engine.set_density_cache_limit(int(p.memory_budget))
+    except Exception as e:
+        print(f"STAGEDENS engine drop: {e!r}")
 
 
 def _memdebug(stage, emb, extra):
@@ -361,7 +468,8 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     exhaust_pool=False, lin_dep_thresh=1e-6, use_gradients=False, grad_level="herm", grad_conv_thresh=1e-5,
                     pool_order="given", embedded=None, use_davidson=False, davidson_tol=1e-5, davidson_max_iter=100,
                     davidson_max_size=40, dm_perturbation=1e-3, davidson_preconditioner=True, dm_vectors="right",
-                    state_weights=None, target_weights=None, space_conv_thresh=1e-6):
+                    state_weights=None, target_weights=None, space_conv_thresh=1e-6, sector_drop_thresh=None,
+                    release_work=None):
     """
     max_iter:              maximum number of enlarge-diagonalize-compress cycles
     target_state:          index (0: lowest root of the target block) or list of indices of the roots the states are
@@ -420,6 +528,13 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                            and the perturbation alpha/2 sum_t (Y_t Y_t^T + Z_t Z_t^T), Z_t the dimer-term contributions to
                            (H^eff)^T l); the error of the Ritz value in the truncated space is of the order of the
                            products of the parts of l and x outside of it
+    release_work:          Davidson sweeps: release_work(frag) frees the work data of fragment frag's density engine
+                           (hummr's intermediate CI spaces, op lists and engines, which are rebuilt on demand), called
+                           for the other fragment as soon as the embedded Hamiltonian of a step is built (the other
+                           fragment's densities are only needed for it), so that one fragment's work data is resident
+                           during the Davidson iterations and the compression; None: kept
+    sector_drop_thresh:    Davidson sweeps: sectors below this weight are dropped from the second sweep on (None:
+                           SECTOR_DROP_THRESH, i.e. XR_SECTOR_DROP or 1e-7; 0: never)
     space_conv_thresh:     Davidson sweeps: converged only if additionally the state spaces have settled, i.e. in the
                            last step of each fragment the weight of its new states outside the span of its previous ones,
                            sum_i w_i (1 - |P_old v_i|^2) / sum_i w_i (w_i the eigenvalues of the reduced density matrix
@@ -737,7 +852,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             xs.append(x)
         return thetas, xs
 
-    def davidson_compress(frag, emb, xs, x_lefts=None):
+    def davidson_compress(frag, emb, xs, x_lefts=None, allow_drop=False):
         """the fragment's new states: dominant eigenvectors of its (perturbed) reduced density matrix per sector,
         averaged over the target roots with target_weights (of the right eigenvectors xs, and the left ones x_lefts,
         if given, see dm_vectors)"""
@@ -753,6 +868,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         # which was ~25 % of the wall time of the naphthalene dimer, cc-pVDZ (10e,10o) fragments); otherwise rho is
         # accumulated and only its largest max_states_per_sector + 1 eigenpairs are computed
         change = {"missing": 0.0, "total": 0.0, "sin": 0.0, "counts": {}}
+        sector_weight = {}
         def nonzero_cols(block):
             return block[:, np.flatnonzero(np.any(block != 0, axis=0))]
         cols = {sec: [nonzero_cols(np.sqrt(w) * v[rows]) for v, _, w in vecs] for sec, rows in emb.rows.items()}
@@ -862,12 +978,26 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 change["sin"] = 1.0
             change["total"] += float(w_new.sum())
             change["counts"][sec] = (len(old), n_keep)
+            sector_weight[sec] = float(np.sum(np.maximum(eigvals, 0.0)))
             states[frag][chg][mult] = [eigvecs[:, i].copy() for i in range(n_keep)]
             if state_weights is not None:
                 state_weights[frag].setdefault(chg, {})[mult] = eigvals[:n_keep]
             print(f"frag {frag}, chg {chg}, mult {mult}: {n_keep} states kept, dens eigvals "
                   f"{np.array2string(eigvals[:n_keep], precision=2)}, largest discarded "
                   f"{eigvals[n_keep] if n_keep < len(eigvals) else 0.:.2e} ({route})")
+        total_weight = sum(sector_weight.values())
+        drop = SECTOR_DROP_THRESH if sector_drop_thresh is None else sector_drop_thresh
+        if allow_drop and drop > 0 and total_weight > 0:
+            for (chg, mult), wsec in sector_weight.items():
+                if wsec / total_weight < drop and len(sector_weight) > 1:
+                    del states[frag][chg][mult]
+                    if not states[frag][chg]:
+                        del states[frag][chg]
+                    if state_weights is not None:
+                        state_weights[frag].get(chg, {}).pop(mult, None)
+                    change["counts"][(chg, mult)] = (change["counts"][(chg, mult)][0], 0)
+                    print(f"frag {frag}, chg {chg}, mult {mult}: sector dropped (weight {wsec / total_weight:.1e} of "
+                          f"the reduced density matrix < sector_drop_thresh = {drop:.0e})")
         print(f"COMPRESSPROF fragment {frag}: dimer terms {prof['terms']:.1f} s, adding {prof['add'] - prof['svd']:.1f} s, "
               f"recompression SVDs {prof['svd']:.1f} s ({n_recompress[0]}), {prof['blocks']} blocks", flush=True)
         rel = change["missing"] / change["total"] if change["total"] > 0 else 0.0
@@ -889,6 +1019,11 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         for it in range(max_iter):
             for frag in range(2):
                 print(f"\n###### Davidson sweep {it}, fragment {frag} ######")
+                try:                                  # (XR_CACHE_AUDIT=1: one audit phase per sweep step)
+                    from hummr_dens import cache_audit
+                    cache_audit.set_phase(f"sweep {it} frag {frag}")
+                except ImportError:
+                    pass
                 dens = emb = None    # (the previous densities and H^eff are released before building the new ones)
                 keys = [_states_key(states[f]) if REUSE_DENS else None for f in range(2)]
                 for f in range(2):
@@ -896,20 +1031,27 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                         dens_kept[f] = None
                 dens = []
                 t_step = time.time()
+                _stage_mem("step start", frag)
                 for f in range(2):
                     if dens_kept[f] is None:
                         dens_kept[f] = (keys[f], build_dens(f, states[f]))
+                        _stage_mem(f"after the densities of fragment {f}", frag)
                     else:
                         print(f"densities of fragment {f} reused (states unchanged)")
                     dens.append(dens_kept[f][1])
                 if not REUSE_DENS:
                     dens_kept = [None, None]
+                _stage_dens("after the densities", frag, dens, release_work)
                 t_dens = time.time() - t_step
                 E, root_vecs, n_states = solve(dens, roots=all_roots)
                 t_solve = time.time() - t_step - t_dens
-                _stage_mem("before H^eff", frag)
+                _stage_mem("after the solve (before H^eff)", frag, trim=True)
                 emb = embedded(frag, dens, last.H1)
                 _stage_mem("after H^eff", frag, emb)
+                if release_work is not None:
+                    # (the other fragment's densities were only needed for H^eff; its hummr work data is rebuilt when
+                    #  it is the active fragment again)
+                    release_work(1 - frag)
                 x0s = [emb.states_to_csf(drop_empty_sectors(states[frag]), d if frag == 0 else d.T) for d in root_vecs]
                 t_emb = time.time() - t_step - t_dens - t_solve
                 if STAGE_MEM:
@@ -927,10 +1069,16 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 energies.append(thetas[target_states] if len(target_states) > 1 else thetas[target_states[0]])
                 t_d = time.time() - t_d
                 t_c = time.time()
-                space_changes.append(davidson_compress(frag, emb, [xs[k] for k in target_states], x_lefts))
+                space_changes.append(davidson_compress(frag, emb, [xs[k] for k in target_states], x_lefts,
+                                                       allow_drop=it >= 1))
                 if hasattr(emb, "release"):
                     emb.release()
                 t_c = time.time() - t_c
+                try:
+                    import heap
+                    heap.trim(min_free=1 << 28)    # (the end of a sweep step: what the step freed back to the system)
+                except ImportError:
+                    pass
                 print(f"TIMING [Davidson sweep {it}, fragment {frag}] total {time.time() - t_step:.1f} s: densities "
                       f"{t_dens:.1f}, solve {t_solve:.1f}, H^eff setup {t_emb:.1f}, Davidson {t_d:.1f}, compress {t_c:.1f}")
                 memory_report(f"Davidson sweep {it}, fragment {frag}")
@@ -954,6 +1102,10 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                       f"space_conv_thresh {space_conv_thresh:.1e})")
         else:
             print(f"WARNING: max_iter = {max_iter} reached before convergence")
+        dens = emb = dens_kept = None
+        if release_work is not None:
+            for frag in range(2):
+                release_work(frag)
         for frag in range(2):
             states[frag] = drop_empty_sectors(states[frag])
         return energies, reduced_energies, states

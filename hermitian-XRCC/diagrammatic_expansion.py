@@ -19,6 +19,8 @@
 import numpy
 from qode.util import struct
 from precontract import precontract
+import os
+import time
 import state_window
 
 ##########
@@ -295,6 +297,41 @@ class _subsystem(object):
             self._items[charges] = _charges(self._supersys_info, self._subsystem, charges, self._diagrams, self._bra_det, self._ket_det)
         return self._items[charges]
 
+def _hummr_engine(dens):
+    """the hummr engine behind a fragment's density dictionary (streamed densities), or None"""
+    if not isinstance(dens, dict):
+        return None
+    for value in dens.values():
+        provider = getattr(value, "provider", None)
+        fragment = getattr(provider, "fragment", None)
+        engine = getattr(fragment, "_engine", None)
+        if engine is not None:
+            return engine
+    return None
+
+RELEASE_TRANSITION_WORK = os.environ.get("XR_RELEASE_TRANSITION_WORK", "1") != "0"
+RELEASE_STATS = {"calls": 0, "bytes": 0.0, "seconds": 0.0}
+
+def release_hummr_work(densities, fragment):
+    """
+    frees the work data of fragment's hummr engine (intermediate CI spaces, op lists, density engines; rebuilt on
+    demand, hummr's release_work_data with malloc_trim), e.g. after the last block of a transition of the outer fragment
+    of XR_term.dimer_matrix; not if another fragment uses the same engine (identical fragments), whose work data would
+    have to be rebuilt for every transition.  XR_RELEASE_TRANSITION_WORK=0: kept
+    """
+    if not RELEASE_TRANSITION_WORK:
+        return
+    engine = _hummr_engine(densities[fragment])
+    release = getattr(engine, "release_work_data", None)
+    if release is None:
+        return
+    if any(_hummr_engine(d) is engine for m, d in enumerate(densities) if m != fragment):
+        return
+    t0 = time.time()
+    RELEASE_STATS["bytes"] += release(True)
+    RELEASE_STATS["calls"] += 1
+    RELEASE_STATS["seconds"] += time.time() - t0
+
 class blocks(object):
     def __init__(self, densities, integrals, diagrams, contract_cache, timings,
                  precon_timings, bra_det=False, ket_det=False, target_multiplicity=None):
@@ -310,11 +347,14 @@ class blocks(object):
     def release_intermediates(self, fragment, transition):
         """
         drops the large pre-contracted intermediates of the density of fragment for the transition
-        ((chg_i, mult_i), (chg_j, mult_j)) (see precontract.cached_if_small), once no block needs them anymore
+        ((chg_i, mult_i), (chg_j, mult_j)) (see precontract.cached_if_small), once no block needs them anymore, and the
+        work data of the fragment's hummr engine (see release_hummr_work), so that one transition's (sector pair's)
+        work data of that fragment is resident at a time
         """
         for cache in (self._supersys_info.contract_cache.rho_S, self._supersys_info.contract_cache.general):
             if hasattr(cache, "release"):
                 cache.release(fragment, transition)
+        release_hummr_work(self.densities, fragment)
     def drop_results(self):
         """
         forgets the evaluated (memoized) diagram blocks of all subsystems, charges and multiplicities (the pre-contracted

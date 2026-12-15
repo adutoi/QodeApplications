@@ -86,6 +86,12 @@ _last_check = [-1e30]
 # interval seconds each, [interval, fn, last time] (bridge_assembly XR_BRIDGE_BIGARRAYS_EVERY)
 PERIODIC = []
 
+def resident_free():
+    """bytes of RSS that are neither live malloc data (in use) nor mmapped blocks: free memory that glibc keeps in its
+    arenas (plus a roughly constant rest: Python's own arenas, thread stacks, code)"""
+    m = _libc.mallinfo2()
+    return rss() - m.uordblks - m.hblkhd
+
 def trim(min_free=TRIM_MIN_FREE, force=False):
     """malloc_trim(0) if the free bytes in the arenas exceed min_free and have grown by more than min_free since the
     last trim, or the resident memory beyond the live malloc data has (_excess, see _last_excess); returns the bytes of RSS released.  (glibc gives the free pages back with madvise, but they stay

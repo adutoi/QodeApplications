@@ -149,7 +149,10 @@ def memory_report(stage, fragments=(), trim=False):
         libc = ctypes.CDLL("libc.so.6")
         libc.mallinfo2.restype = _mallinfo2
         mi = libc.mallinfo2()
-        parts.append(f"heap in use {mi.uordblks / GB:.2f} / free {mi.fordblks / GB:.2f} / mmapped {mi.hblkhd / GB:.2f} GB")
+        # (free: glibc's count, which includes pages already returned by malloc_trim; resident free: RSS - in use -
+        #  mmapped, the freed memory that is still resident, plus a constant rest of about 1 GB)
+        parts.append(f"heap in use {mi.uordblks / GB:.2f} / free {mi.fordblks / GB:.2f} / mmapped {mi.hblkhd / GB:.2f} GB, "
+                     f"resident free {(rss() - mi.uordblks - mi.hblkhd) / GB:.2f} GB")
     except (OSError, AttributeError):
         libc = None
     parts.append(f"large cache {precontract_module._large_bytes / GB:.2f} GB")
@@ -163,6 +166,13 @@ def memory_report(stage, fragments=(), trim=False):
     import heap
     if heap.stats["trims"]:
         parts.append(f"heap trims {heap.stats['trims']} ({heap.stats['released_bytes'] / GB:.2f} GB released)")
+    try:
+        from diagrammatic_expansion import RELEASE_STATS
+        if RELEASE_STATS["calls"]:
+            parts.append(f"hummr transition releases {RELEASE_STATS['calls']} ({RELEASE_STATS['bytes'] / GB:.2f} GB, "
+                         f"{RELEASE_STATS['seconds']:.1f} s)")
+    except ImportError:
+        pass
     seen = set()
     for frag in fragments:
         engine = getattr(frag, "_engine", frag)
