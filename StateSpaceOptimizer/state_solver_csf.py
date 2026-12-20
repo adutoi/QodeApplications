@@ -748,7 +748,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                     mask[rows, cols] = True
         return mask
 
-    def davidson(emb, x0s, E0s, transpose=False, tol=None):
+    def davidson(emb, x0s, E0s, transpose=False, tol=None, consume_guess=False):
         """the lowest len(x0s) (real) eigenpairs of H^eff (transpose: (H^eff)^T, i.e. the left eigenvectors) in the
         allowed sector pairs, ordered by their energy, starting from x0s (non-symmetric block Davidson; the converged
         roots get no further correction vectors).  Returns (thetas, xs) with unit-norm x[p, b]."""
@@ -809,6 +809,10 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
             Y = real_eigenvectors(thetas.real, Y, degeneracy_tol=1e-8 + 1e-8 * np.abs(thetas.real).max())
             return thetas.real, Y
         orthonormal_add([x0[mask] for x0 in x0s])
+        if consume_guess:
+            # (the caller's full-size guesses (dim_a x dim_b each, ~7x the Davidson dimension) are not needed any more:
+            #  released for the whole Davidson, 4 x 5.3 GB for the anthracene (14,14) dimer at 97 M (2026-12-18))
+            x0s.clear()
         orthonormal_add([np.random.default_rng(m).standard_normal(n) for _ in range(k - m)])
         thetas, res = np.asarray(E0s, dtype=float), np.full(k, np.inf)
         for it in range(davidson_max_iter):
@@ -856,12 +860,16 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         """the fragment's new states: dominant eigenvectors of its (perturbed) reduced density matrix per sector,
         averaged over the target roots with target_weights (of the right eigenvectors xs, and the left ones x_lefts,
         if given, see dm_vectors)"""
-        vecs = []
-        for w, x, xl in zip(target_weights, xs, x_lefts if x_lefts is not None else [None] * len(xs)):
+        # (one root at a time: its full-size vectors (dim_a x dim_b, ~7x the Davidson dimension) are released from the
+        #  lists xs / x_lefts after its columns and dimer terms are added; with all 4 roots at once the compression of
+        #  the anthracene (14,14) dimer at 97 M ran out of memory (2026-12-18))
+        n_roots_c = len(xs)
+        def root_vecs_of(r):
+            w = target_weights[r]
+            xl = x_lefts[r] if x_lefts is not None else None
             if xl is None:
-                vecs.append((x, False, w))
-            else:
-                vecs += [(x, False, w / 2), (xl / np.linalg.norm(xl), True, w / 2)]
+                return [(xs[r], False, w)]
+            return [(xs[r], False, w / 2), (xl / np.linalg.norm(xl), True, w / 2)]
         # rho = X X^T per sector, the columns of X: sqrt(w) v[rows] and sqrt(dm_perturbation w) y[rows] of the dimer
         # terms y (only the ones with nonzero rows in the sector are kept).  If X has clearly fewer columns than rows,
         # the eigenpairs come from the thin SVD of X (exact; O(n m^2) instead of the O(n^3) eigh of the dense n x n rho,
@@ -871,8 +879,8 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
         sector_weight = {}
         def nonzero_cols(block):
             return block[:, np.flatnonzero(np.any(block != 0, axis=0))]
-        cols = {sec: [nonzero_cols(np.sqrt(w) * v[rows]) for v, _, w in vecs] for sec, rows in emb.rows.items()}
-        n_cols = {sec: sum(c.shape[1] for c in cs) for sec, cs in cols.items()}
+        cols = {sec: [np.zeros((rows.stop - rows.start, 0))] for sec, rows in emb.rows.items()}    # (empty sectors: 0 columns)
+        n_cols = {sec: 0 for sec in emb.rows}
         rhos = {}
         n_recompress = [0]
         rank = {sec: 0 for sec in emb.rows}
@@ -912,7 +920,12 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 rhos[sec] = X @ X.T
                 cols[sec] = None
             rhos[sec] += block @ block.T
-        if dm_perturbation > 0:
+        for r in range(n_roots_c):
+          vecs = root_vecs_of(r)
+          for v, _, w in vecs:
+            for sec, rows in emb.rows.items():
+                add(sec, np.sqrt(w) * v[rows])
+          if dm_perturbation > 0:
             # the dimer-term contributions one at a time (all of them at once: one dim_a x dim_b array per term)
             # (only each term's nonzero block, see dimer_term_blocks; dimer_terms: one full dim_a x dim_b array per term)
             for v, tr, w in vecs:
@@ -927,6 +940,10 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                         prof["blocks"] += 1
                     t0 = time.time()
                     prof["add"] += t0 - t1
+          vecs = v = None
+          xs[r] = None
+          if x_lefts is not None:
+              x_lefts[r] = None
         for (chg, mult), rows in emb.rows.items():
             sec = (chg, mult)
             n = rows.stop - rows.start
@@ -1025,6 +1042,10 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 except ImportError:
                     pass
                 dens = emb = None    # (the previous densities and H^eff are released before building the new ones)
+                # (and the previous step's guess and result vectors: each spans the full product space of the previous
+                #  active fragment, ~7x the Davidson dimension, 3.3 GB per root for the anthracene (14,14) dimer at 59 M,
+                #  so that with 4 target roots ~26 GB stayed alive through the next step and its Davidson (OOM, 2026-12-17))
+                x0s = xs = x_lefts = None
                 keys = [_states_key(states[f]) if REUSE_DENS else None for f in range(2)]
                 for f in range(2):
                     if dens_kept[f] is not None and dens_kept[f][0] != keys[f]:
@@ -1060,7 +1081,8 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 t_d = time.time()
                 tol = adaptive_davidson_tol(energies, step_tols, davidson_tol, conv_thresh, force_full_tol)
                 step_tols.append(tol)
-                thetas, xs = davidson(emb, x0s, np.atleast_1d(E), tol=tol)
+                thetas, xs = davidson(emb, x0s, np.atleast_1d(E), tol=tol, consume_guess=True)
+                x0s = None
                 if dm_vectors == "left_right":
                     x_lefts = davidson(emb, xs, thetas, transpose=True, tol=tol)[1]
                     x_lefts = [x_lefts[k] for k in target_states]
@@ -1069,8 +1091,11 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 energies.append(thetas[target_states] if len(target_states) > 1 else thetas[target_states[0]])
                 t_d = time.time() - t_d
                 t_c = time.time()
-                space_changes.append(davidson_compress(frag, emb, [xs[k] for k in target_states], x_lefts,
-                                                       allow_drop=it >= 1))
+                xs_bytes = sum(x.nbytes for x in xs)
+                # (the target vectors are handed over: davidson_compress releases each one after its root is done)
+                xs = [xs[k] for k in target_states]
+                space_changes.append(davidson_compress(frag, emb, xs, x_lefts, allow_drop=it >= 1))
+                xs = x_lefts = None
                 if hasattr(emb, "release"):
                     emb.release()
                 t_c = time.time() - t_c
@@ -1084,7 +1109,7 @@ def optimize_states(max_iter, xr_order, states, additional_states, ints, build_d
                 memory_report(f"Davidson sweep {it}, fragment {frag}")
                 if MEMDEBUG:
                     _memdebug(f"Davidson sweep {it}, fragment {frag}", emb,
-                              {"xs": sum(x.nbytes for x in xs), "states": sum(np.asarray(v).nbytes for f in range(2)
+                              {"xs": xs_bytes, "states": sum(np.asarray(v).nbytes for f in range(2)
                                for bm in states[f].values() for vs in bm.values() for v in vs)})
                 print(f"History of embedded XR[0] energies (without nuc_rep):", energies)
             print("History of the state space changes (relative weight outside the previous space):",
